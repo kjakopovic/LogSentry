@@ -1,0 +1,20 @@
+2026-11-19 17:37:26,411 INFO     uvicorn.error: Started server process [1]
+2026-11-19 17:37:40,430 WARNING  demoapp.api: User 3230 not found
+2026-11-19 17:37:49,108 ERROR    demoapp.api: Unhandled error on GET /reports/average
+Traceback (most recent call last):
+  File "/srv/app/main.py", line 195, in average_per_day
+    return {"days": days, "average_per_day": round(float(total) / days, 2)}
+                                                   ~~~~~~~~~~~~~^~~~~~
+ZeroDivisionError: float division by zero
+2026-11-19 17:37:55,002 CRITICAL demoapp.api: Database unavailable at startup
+Traceback (most recent call last):
+  File "/srv/app/main.py", line 37, in lifespan
+    with db.connection() as conn:
+psycopg.OperationalError: connection failed: Connection refused
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/srv/app/db.py", line 40, in fatal_exit
+SystemExit: 3
+2026-11-19 17:37:56,120 INFO     demoapp.http: Request GET /orders -> 200 (19.6 ms)

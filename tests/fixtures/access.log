@@ -1,0 +1,8 @@
+198.51.100.38 - - [19/Nov/2026:17:37:27 +0000] "GET /reports/daily HTTP/1.1" 200 352 "-" "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Safari/604.1" rt=0.042 urt="0.042"
+198.51.100.24 - - [19/Nov/2026:17:37:36 +0000] "POST /orders HTTP/1.1" 201 98 "-" "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Safari/604.1" rt=0.028 urt="0.027"
+198.51.100.39 - - [19/Nov/2026:17:37:40 +0000] "GET /users/3230 HTTP/1.1" 404 27 "-" "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Safari/604.1" rt=0.042 urt="0.042"
+203.0.113.218 - - [19/Nov/2026:17:37:50 +0000] "GET /config.php HTTP/1.1" 404 22 "-" "python-requests/2.32" rt=0.003 urt="0.003"
+172.28.0.1 - - [19/Nov/2026:17:37:49 +0000] "GET /reports/average?days=0 HTTP/1.1" 500 34 "-" "curl/8.5.0" rt=0.032 urt="0.032"
+198.51.100.28 - - [19/Nov/2026:17:37:26 +0000] "GET /orders?limit=25 HTTP/1.1" 502 559 "-" "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0" rt=0.000 urt="0.001"
+203.0.113.7 - - [19/Nov/2026:17:38:02 +0000] "\x16\x03\x01\x00\xF7\x01\x00\x00" 400 157 "-" "-" rt=0.001 urt="-"
+this line is not an nginx log line
