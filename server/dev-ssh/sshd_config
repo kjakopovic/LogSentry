@@ -1,0 +1,11 @@
+# Iste postavke kao u server/setup.md, korak 3.
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AllowUsers logsentry
+
+Match User logsentry
+    AllowTcpForwarding local
+    PermitOpen api:8000
+    X11Forwarding no
+    AllowAgentForwarding no

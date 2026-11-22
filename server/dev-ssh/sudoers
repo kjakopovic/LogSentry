@@ -1,0 +1,2 @@
+# Isto pravilo kao u server/setup.md, korak 6: samo naredbe za čitanje.
+logsentry ALL=(root) NOPASSWD: /usr/bin/docker ps, /usr/bin/docker ps *, /usr/bin/docker logs *, /usr/bin/docker events, /usr/bin/docker events *

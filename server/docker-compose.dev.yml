@@ -1,0 +1,17 @@
+# Dodatak za lokalni razvoj: SSH kontejner koji glumi VPS.
+# Pokretanje: docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
+# ili u .env postavi COMPOSE_FILE=docker-compose.yml:docker-compose.dev.yml
+#
+# Kontejner ima Docker socket, što je root pristup računalu. Nikad ga ne pokreći na serveru.
+
+services:
+  dev-ssh:
+    build: ./dev-ssh
+    container_name: demo-dev-ssh
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${SSH_PORT:-2222}:22"
+    volumes:
+      - ${LOGSENTRY_DEV_PUBKEY:-${HOME}/.ssh/logsentry_dev.pub}:/keys/authorized_keys:ro
+      - ${LOG_DIR:-./logs}:/var/log/demoapp:ro
+      - /var/run/docker.sock:/var/run/docker.sock
