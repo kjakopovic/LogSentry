@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="hr">
+<head>
+<meta charset="utf-8">
+<title>logsentry – izvještaj za 2. kontrolnu točku</title>
+<style>
+  @page { size: A4; margin: 16mm 16mm 15mm; }
+  :root { --teal: #0e6b7d; --ink: #1c2b33; --muted: #5d6f78; --line: #cfd8dc; --bg: #f3f6f7;
+          --ok: #1b7a45; --part: #b36b00; --todo: #8a959b; }
+  * { box-sizing: border-box; }
+  body { font-family: "Ubuntu Sans", "Ubuntu", sans-serif; font-size: 9.6pt; line-height: 1.42;
+         color: var(--ink); margin: 0; }
+  code, pre, .mono { font-family: "Ubuntu Sans Mono", "Ubuntu Mono", monospace; }
+  code { color: var(--teal); font-size: 0.95em; white-space: nowrap; }
+  h1 { font-size: 19pt; line-height: 1.15; margin: 0 0 4px; }
+  h1 code { font-size: 1em; }
+  .meta { font-size: 8.6pt; padding-bottom: 7px; border-bottom: 2px solid var(--teal); }
+  .meta span { margin-right: 22px; }
+  h2 { font-size: 12pt; margin: 13px 0 5px; break-after: avoid; }
+  h2 .n { color: var(--teal); margin-right: 5px; }
+  p { margin: 0 0 6px; }
+  ul { margin: 0 0 6px; padding-left: 17px; }
+  li { margin-bottom: 2px; }
+  table { width: 100%; border-collapse: collapse; margin: 3px 0 7px; break-inside: avoid; }
+  th { text-align: left; font-size: 7.4pt; letter-spacing: .06em; text-transform: uppercase;
+       color: var(--muted); font-weight: 500; padding: 3px 8px 3px 0;
+       border-bottom: 1.2px solid var(--ink); }
+  td { padding: 3.5px 8px 3.5px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+  td:first-child { font-weight: 600; white-space: nowrap; }
+  .s { white-space: nowrap; font-weight: 600; }
+  .ok { color: var(--ok); } .part { color: var(--part); } .todo { color: var(--todo); }
+  pre { background: var(--bg); border-left: 3px solid var(--teal); margin: 4px 0 7px;
+        padding: 6px 9px; font-size: 7.5pt; line-height: 1.32; white-space: pre; overflow: hidden;
+        break-inside: avoid; }
+  .cap { font-size: 8pt; color: var(--muted); margin: -2px 0 7px; }
+  .flow { display: flex; align-items: stretch; gap: 5px; margin: 5px 0 3px; break-inside: avoid; }
+  .box { flex: 1; border: 1.2px solid var(--ok); border-radius: 5px; padding: 4px 6px;
+         background: #eef7f1; font-size: 8pt; line-height: 1.25; }
+  .box b { display: block; font-size: 8.6pt; }
+  .box.p { border-color: var(--part); background: #fdf5e6; }
+  .box.t { border-color: var(--todo); background: #f4f5f6; border-style: dashed; color: var(--muted); }
+  .arrow { align-self: center; color: var(--muted); font-size: 10pt; }
+  .cols { display: flex; gap: 16px; }
+  .cols > div { flex: 1; } .cols > div:first-child { flex: 1.5; }
+</style>
+</head>
+<body>
+
+<h1><code>logsentry</code>: izvještaj za 2. kontrolnu točku</h1>
+<div class="meta">
+  <span><b>Student:</b> Karlo Jakopović</span>
+  <span><b>Datum:</b> 27. 11. 2026.</span>
+  <span><b>Jezik:</b> Python 3.12</span>
+</div>
+
+<h2><span class="n">1</span>Sažetak</h2>
+<p>Faze <b>0 (Server)</b> i <b>1 (Temelj)</b> iz plana implementacije dovršene su u cijelosti: demo
+aplikacija radi u Dockeru i piše logove u tri formata, a alat se preko SSH-a spaja na server,
+inkrementalno preuzima povijest logova iz datoteka i Docker kontejnera, parsira je, sprema u SQLite
+bazu s FTS5 indeksom te nudi pretragu i statistiku. Iz faze <b>2 (Uživo)</b>, koja je po planu u tijeku
+do 7. 12., gotovi su spajanje tracebackova i čitanje izlaza kontejnera, a naredba <code>watch</code> i
+tunel tek slijede. Detektori, HTML izvještaj i evaluacija ostaju za 3. kontrolnu točku.</p>
+<p>Repozitorij trenutno ima 12 commitova, oko 2260 redaka koda alata i 965 redaka testova. Svih 56
+unit testova prolazi, a <code>ruff</code> ne javlja primjedbe.</p>
+
+<div class="flow">
+  <div class="box"><b>Server</b>nginx, FastAPI, PostgreSQL, generator prometa</div>
+  <div class="arrow">→</div>
+  <div class="box p"><b>Transport</b>SSH exec i SFTP gotovi; tunel slijedi</div>
+  <div class="arrow">→</div>
+  <div class="box p"><b>Izvori</b>datoteke i <span class="mono">docker logs</span>; praćenje uživo slijedi</div>
+  <div class="arrow">→</div>
+  <div class="box"><b>Parseri</b>nginx, JSON, Python tekst</div>
+  <div class="arrow">→</div>
+  <div class="box"><b>Baza</b>SQLite + FTS5, pozicije izvora</div>
+  <div class="arrow">→</div>
+  <div class="box t"><b>Detektori</b>šest algoritama</div>
+  <div class="arrow">→</div>
+  <div class="box p"><b>Izlaz</b>pretraga i statistika; alerti i HTML slijede</div>
+</div>
+<p class="cap">Slika 1. Arhitektura iz plana s označenim stanjem: zeleno je gotovo, narančasto djelomično, sivo predstoji.</p>
+
+<h2><span class="n">2</span>Stanje prema planu rada</h2>
+<table>
+  <tr><th>Faza</th><th>Razdoblje</th><th>Planirano</th><th>Stanje</th></tr>
+  <tr><td>0 · Server</td><td>27. 10. – 9. 11.</td>
+      <td><code>docker compose</code> stack, generator prometa, upute za hardening i deploy</td>
+      <td class="s ok">gotovo</td></tr>
+  <tr><td>1 · Temelj</td><td>10. 11. – 23. 11.</td>
+      <td>SSH sloj, <code>init</code>, <code>fetch</code>, parseri, SQLite, <code>search</code>, <code>stats</code></td>
+      <td class="s ok">gotovo</td></tr>
+  <tr><td>2 · Uživo</td><td>24. 11. – 7. 12.</td>
+      <td><code>watch</code>, Docker streamovi, spajanje tracebackova, tunel</td>
+      <td class="s part">u tijeku</td></tr>
+  <tr><td>3 · Detekcija</td><td>8. 12. – 4. 1.</td>
+      <td>Svih šest detektora, <code>errors</code>, <code>analyze</code></td>
+      <td class="s todo">predstoji</td></tr>
+  <tr><td>4 · Završno</td><td>5. 1. – 18. 1.</td>
+      <td><code>report</code>, evaluacija, dokumentacija, priprema demonstracije</td>
+      <td class="s todo">predstoji</td></tr>
+</table>
+
+<h2><span class="n">3</span>Naredbe</h2>
+<table>
+  <tr><th>Naredba</th><th>Što trenutno radi</th><th>Stanje</th></tr>
+  <tr><td><code>init</code></td>
+      <td>Interaktivno ili opcijama stvara <code>config.toml</code> s profilom za demo aplikaciju; <code>--append</code> dodaje daljnje profile (npr. lokalni i VPS).</td>
+      <td class="s ok">gotovo</td></tr>
+  <tr><td><code>server test</code></td>
+      <td>Provjerava vezu, čitljivost svake log datoteke, pristup Dockeru, stanje kontejnera i najmanja prava (<code>sudo -l</code> mora odbiti <code>docker stop</code>).</td>
+      <td class="s ok">gotovo</td></tr>
+  <tr><td><code>server status</code></td>
+      <td>Kontejneri sa stanjem, log datoteke s veličinom, zadnjom izmjenom i brojem arhiva, zauzeće diska. Broj restartova i <code>/health</code> kroz tunel još nedostaju.</td>
+      <td class="s part">djelomično</td></tr>
+  <tr><td><code>fetch</code></td>
+      <td>Inkrementalno preuzima datoteke (SFTP) i izlaz kontejnera (<code>docker logs</code>), podržava rotaciju i <code>.gz</code>; <code>--full</code> čita izvor ispočetka, <code>-s</code> bira izvore.</td>
+      <td class="s ok">gotovo</td></tr>
+  <tr><td><code>search</code></td>
+      <td>FTS5 pretraga teksta uz filtre po razini, vremenu, izvoru i kontejneru; <code>-d</code> prikazuje traceback i dodatna polja, <code>--raw</code> ispisuje izvorne retke.</td>
+      <td class="s ok">gotovo</td></tr>
+  <tr><td><code>stats</code></td>
+      <td>Pregled po izvorima i razinama; <code>--by</code> <code>hour</code> (graf <code>plotext</code>), <code>level</code>, <code>source</code>, <code>container</code>, <code>status</code>, <code>error</code>.</td>
+      <td class="s ok">gotovo</td></tr>
+  <tr><td><code>watch</code></td><td>Praćenje više izvora uživo uz filtre.</td><td class="s todo">predstoji</td></tr>
+  <tr><td><code>errors top · show</code></td><td>Grupirane greške po fingerprintu. Privremena zamjena je <code>stats --by error</code>, koja grupira po zadnjem retku tracebacka.</td><td class="s todo">predstoji</td></tr>
+  <tr><td><code>analyze · report</code></td><td>Detektori nad poviješću i HTML izvještaj.</td><td class="s todo">predstoji</td></tr>
+</table>
+
+<h2><span class="n">4</span>Implementirane komponente</h2>
+<p><b>Server i demo aplikacija</b> (<code>server/</code>). Stack <code>docker compose</code> s nginxom,
+FastAPI aplikacijom vezanom na <code>127.0.0.1</code> i PostgreSQL-om. Aplikacija piše JSON log u
+datoteku i čitljiv tekst s tracebackovima na stdout, a nginx access log s trajanjem zahtjeva.
+Generator prometa ima scenarije <code>normal</code>, <code>db-outage</code>, <code>bruteforce</code> i
+<code>scan</code>. Upute za deploy na VPS (SSH samo ključem, <code>ufw</code>, korisnik
+<code>logsentry</code> sa <code>sudoers</code> pravilom samo za <code>docker logs</code>, <code>ps</code> i
+<code>events</code>, <code>logrotate</code>) nalaze se u <code>server/setup.md</code>. Za razvoj je dodan
+kontejner <code>dev-ssh</code> koji glumi VPS s istim SSH postavkama i istim <code>sudoers</code>
+pravilom, pa se cijeli put preko SSH-a može isprobati lokalno.</p>
+
+<p><b>Transport</b> (<code>logsentry/transport/</code>). Apstraktno sučelje <code>Transport</code>
+(<code>stat</code>, <code>listdir</code>, <code>open</code>, <code>start</code>, <code>run</code>) ima dvije
+implementacije: <code>SSHTransport</code> nad bibliotekom <code>paramiko</code> i
+<code>LocalTransport</code>. Jedna SSH veza služi i za exec kanale i za SFTP. Prijava je isključivo
+ključem, a provjera ključa servera ima načine <code>strict</code> i <code>accept-new</code>; promijenjeni
+ključ servera uvijek se odbija. Greške veze prevode se u razumljive poruke s uputom što napraviti.</p>
+
+<p><b>Izvori</b> (<code>logsentry/sources/</code>). <code>FileSource</code> i <code>DockerSource</code>
+vraćaju samo nove zapise i novu poziciju čitanja. <b>Parseri</b> (<code>logsentry/parsers/</code>) za
+nginx access log, JSON log i tekstualni Python log pretvaraju retke u jedinstveni
+<code>LogEvent(ts, izvor, kontejner, razina, poruka, extra)</code> s vremenom uvijek u UTC-u.
+<b>Baza</b> (<code>logsentry/storage/</code>) je SQLite u načinu WAL s tablicom zapisa, FTS5 indeksom
+koji se puni okidačima i tablicom pozicija izvora. <b>Konfiguracija</b>
+(<code>logsentry/config.py</code>) učitava TOML s više profila i provjerava ga uz poruke koje navode
+točno polje s greškom.</p>
+
+<h2><span class="n">5</span>Ključna tehnička rješenja</h2>
+<ul>
+  <li><b>Inkrementalno čitanje uz rotaciju.</b> Pozicija datoteke pamti inode, broj pročitanih bajtova
+      i SHA-256 potpis prvih do 1 KB sadržaja. Kad se datoteka rotira, po potpisu se pronalazi arhiva
+      (i komprimirana <code>.gz</code>) u kojoj je ostatak nepročitanih redaka, zatim se čitaju sve
+      novije arhive pa nova datoteka. Pokriveni su i slučajevi više rotacija između dva čitanja,
+      skraćene datoteke, datoteke koja trenutno ne postoji i nedovršenog zadnjeg retka, koji čeka
+      sljedeće čitanje.</li>
+  <li><b>Bez rupa i duplikata.</b> Zapisi i nova pozicija izvora spremaju se u istoj transakciji. Ako
+      veza pukne usred preuzimanja, baza ostaje nepromijenjena i sljedeći <code>fetch</code> kreće s
+      istog mjesta.</li>
+  <li><b>Docker izlaz.</b> Pozicija je Dockerova vremenska oznaka zadnjeg retka u nanosekundama,
+      normalizirana na fiksnu širinu. Sljedeće čitanje koristi <code>--since</code> i preskače retke s
+      istim ili starijim vremenom.</li>
+  <li><b>Višelinijski zapisi.</b> Parser Python teksta ima stanje: retci bez zaglavlja pridružuju se
+      prethodnom zapisu, pa traceback (i ulančane iznimke) postaje jedan događaj s poljima
+      <code>traceback</code> i <code>error</code>.</li>
+  <li><b>Nepoznati retci.</b> Redak koji parser ne razumije ne odbacuje se, nego se sprema s razinom
+      <code>UNPARSED</code>, primjerice binarni sadržaj koji skeneri šalju nginxu.</li>
+  <li><b>Sigurnost.</b> Naredbe se na serveru sastavljaju sa <code>shlex.join</code>, upiti u bazu su
+      parametrizirani, a svaka riječ pretrage postaje FTS5 fraza u navodnicima.</li>
+  <li><b>Brzina SFTP-a.</b> Čitanje koristi <code>prefetch</code>, jer bi inače svaki blok od 32 KB
+      čekao zaseban odgovor servera.</li>
+</ul>
+
+<h2><span class="n">6</span>Primjer rada</h2>
+<pre>$ logsentry fetch
+ Izvor   Novih zapisa          $ logsentry fetch          # drugo pokretanje: ništa novo
+ app                8           app                0
+ nginx              8           nginx              0
+
+$ logsentry search --level warning -n 6
+2026-11-19 17:37:40.430 WARNING  app    User 3230 not found
+2026-11-19 17:37:49.000 ERROR    nginx  GET /reports/average?days=0 -> 500
+2026-11-19 17:37:49.108 ERROR    app    Unhandled error on GET /reports/average  (ZeroDivisionError: …)
+2026-11-19 17:37:50.000 WARNING  nginx  GET /config.php -> 404
+2026-11-19 17:37:55.002 CRITICAL app    Database unavailable at startup
+2026-11-19 17:38:02.000 WARNING  nginx  "\x16\x03\x01\x00\xF7\x01\x00\x00" -> 400
+Prikazano 6 od 8 zapisa (najnovijih).</pre>
+<p class="cap">Ispis 1. Stvarni izlaz alata nad testnim logovima iz <span class="mono">tests/fixtures/</span> (tablica <span class="mono">fetch</span> skraćena radi prostora).</p>
+
+<h2><span class="n">7</span>Testiranje</h2>
+<div class="cols">
+<div>
+<table>
+  <tr><th>Područje</th><th>Testova</th><th>Što provjerava</th></tr>
+  <tr><td>Parseri</td><td>9</td><td>tri formata, tracebackovi, neispravni retci</td></tr>
+  <tr><td>Izvor: datoteka</td><td>9</td><td>rotacija, <code>.gz</code>, skraćivanje, pozicija</td></tr>
+  <tr><td>Izvor: Docker</td><td>5</td><td>vremenske oznake, bez duplikata, greške</td></tr>
+  <tr><td>Baza</td><td>10</td><td>filtri, FTS, transakcije, grupiranje</td></tr>
+  <tr><td>Konfiguracija, CLI, ostalo</td><td>23</td><td>provjera TOML-a, naredbe, vrijeme, <code>fetch</code></td></tr>
+  <tr><td>Integracija (SSH)</td><td>4</td><td>pravi SSH i SFTP na <code>dev-ssh</code></td></tr>
+</table>
+</div>
+<div>
+<p>Unit testovi (56) koriste <code>LocalTransport</code> i fixture logove, pa rade bez servera i
+pokreću se na svakom pushu kroz GitHub Actions zajedno s <code>ruff check</code> i
+<code>ruff format --check</code>.</p>
+<p>Četiri integracijska testa traže pokrenut <code>dev-ssh</code> kontejner i zato se uključuju
+varijablama okoline. Provjeravaju odbijanje pogrešnog ključa, najmanja prava, rotaciju datoteke preko
+SFTP-a i čitanje <code>docker logs</code> bez duplikata.</p>
+</div>
+</div>
+
+<h2><span class="n">8</span>Plan do 3. kontrolne točke</h2>
+<table>
+  <tr><th>Rok</th><th>Zadatak</th><th>Kriterij završetka</th></tr>
+  <tr><td>do 7. 12.</td>
+      <td><code>watch</code> s više izvora uživo (<code>docker logs -f</code>, praćenje datoteka), filtri po razini, kontejneru i regexu; <code>direct-tcpip</code> tunel do <code>/health</code>; <code>docker events</code></td>
+      <td>Live prikaz više izvora s filtrima</td></tr>
+  <tr><td>do 4. 1.</td>
+      <td><code>BaseDetector</code> s <code>feed</code> i <code>flush</code>; fingerprint grešaka, nova greška, skok broja grešaka (EWMA), restart petlja, brute-force, skeniranje; <code>errors top · show</code>, <code>analyze</code>; pragovi u konfiguraciji, deduplikacija i cooldown alerta</td>
+      <td>Svi scenariji generatora otkriveni</td></tr>
+  <tr><td>do 18. 1.</td>
+      <td><code>report</code> (<code>jinja2</code>, <code>matplotlib</code>); bilježenje vremena incidenata u generatoru te izračun preciznosti i odziva; završna dokumentacija i priprema demonstracije</td>
+      <td>Testovi prolaze, izvještaj generiran</td></tr>
+</table>
+<p>Glavni preostali rizik je broj lažnih alerta kod detektora skoka grešaka. Zato je generator prometa
+s četiri scenarija napravljen unaprijed, pa se pragovi mogu podešavati na ponovljivim podacima čim prvi
+detektor bude gotov.</p>
+
+</body>
+</html>
