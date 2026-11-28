@@ -1,7 +1,11 @@
 # Pokretanje i testiranje demo servera
 
-Ovaj vodič prolazi kroz lokalno pokretanje demo aplikacije, korak po korak, kako smo ga prošli
-pri prvom testiranju. Za svaki korak piše što trebaš vidjeti i zašto je to važno.
+Ovaj vodič prolazi kroz lokalno pokretanje demo aplikacije i alata LogSentry, korak po korak.
+Za svaki korak piše što trebaš vidjeti i zašto je to važno.
+
+Sve se može isprobati bez VPS-a. Uz demo aplikaciju lokalno se pokreće i kontejner `dev-ssh`, koji
+glumi server: ima SSH, korisnika `logsentry` s istim pravima kao na VPS-u i logove u
+`/var/log/demoapp`. Alat se na njega spaja potpuno jednako kao kasnije na pravi server.
 
 Što je demo aplikacija i zašto postoji objašnjava [docs/demo-aplikacija.md](docs/demo-aplikacija.md).
 Postavljanje na pravi VPS opisano je u [server/setup.md](server/setup.md).
@@ -13,12 +17,13 @@ Postavljanje na pravi VPS opisano je u [server/setup.md](server/setup.md).
 | [1. Preduvjeti](#1-preduvjeti) | Docker i Python su spremni |
 | [2. Alat LogSentry](#2-alat-logsentry) | Alat se instalira i testovi prolaze |
 | [3. Konfiguracija](#3-konfiguracija) | Postoji `.env` s lozinkom baze |
-| [4. Pokretanje](#4-pokretanje) | Sva četiri kontejnera rade |
+| [4. Pokretanje](#4-pokretanje) | Svih pet kontejnera radi |
 | [5. Osnovni zahtjevi](#5-osnovni-zahtjevi) | Aplikacija odgovara, interni endpointi nisu javni |
 | [6. Logovi](#6-logovi) | Logovi postoje u tri formata |
 | [7. Napadi](#7-napadi) | Brute-force i skeniranje ostavljaju trag |
 | [8. Ispad baze](#8-ispad-baze) | Sustav pada lančano i sam se oporavlja |
-| [9. Gašenje](#9-gašenje-i-čišćenje) | Sve je počišćeno |
+| [9. LogSentry preko SSH-a](#9-logsentry-preko-ssh-a) | Alat čita, sprema i pretražuje logove |
+| [10. Gašenje](#10-gašenje-i-čišćenje) | Sve je počišćeno |
 
 Sve naredbe pokreću se iz korijena repozitorija, osim ako piše drukčije.
 
@@ -43,7 +48,8 @@ systemctl --user start docker-desktop
 
 ## 2. Alat LogSentry
 
-Alat je zasad kostur, pa ovdje samo provjeravaš da se ispravno instalira.
+Ovdje provjeravaš da se alat ispravno instalira i da testovi prolaze. Za testove ne treba ni
+Docker ni SSH.
 
 ```bash
 python3 -m venv .venv
@@ -61,7 +67,8 @@ python3 -m venv .venv
 .venv/bin/pytest
 ```
 
-✅ Ispis `logsentry 0.1.0` i `1 passed`.
+✅ Ispis `logsentry 0.1.0`, a testovi završe s `passed` i `4 skipped`. Preskočena su četiri
+integracijska testa koja trebaju SSH; pokrećeš ih u [koraku 9](#9-logsentry-preko-ssh-a).
 
 Opcija `-e` instalira paket tako da se izmjene u kodu vide odmah, bez ponovne instalacije.
 
@@ -89,8 +96,26 @@ Ostale postavke:
 | `APP_UID`, `APP_GID` | `1000` | Ako tvoj korisnik nema UID 1000 (provjeri s `id -u`) |
 | `LOG_DIR` | `./logs` | Lokalno ne treba, na VPS-u je `/var/log/demoapp` |
 | `TRAFFIC_RATE` | `1` | Broj zahtjeva u sekundi koje generator šalje |
+| `SSH_PORT` | `2222` | Port lokalnog SSH-a (`dev-ssh`), ako je 2222 zauzet |
 
 `.env` je u `.gitignore`, pa lozinka nikad ne završi na GitHubu.
+
+**Lokalni SSH.** Kontejner `dev-ssh` opisan je u zasebnoj datoteci `docker-compose.dev.yml`, jer
+ima pristup Docker socketu i nikad ne smije završiti na serveru. Da ga `docker compose` uvijek
+uključi, dodaj ovaj redak u `server/.env`:
+
+```bash
+echo "COMPOSE_FILE=docker-compose.yml:docker-compose.dev.yml" >> server/.env
+```
+
+Alat se na `dev-ssh` prijavljuje ključem, kao i na VPS. Napravi ključ bez lozinke:
+
+```bash
+ssh-keygen -t ed25519 -N "" -f ~/.ssh/logsentry_dev -C logsentry-dev
+```
+
+Kontejner čita javni ključ iz `~/.ssh/logsentry_dev.pub`. Ključ mora biti unutar tvog home
+direktorija, jer Docker Desktop drugim mapama ne može pristupiti.
 
 ## 4. Pokretanje
 
@@ -108,8 +133,11 @@ Prvo pokretanje traje dulje jer se preuzimaju slike i grade kontejneri `api` i `
 docker compose ps
 ```
 
-✅ Četiri kontejnera: `demo-nginx`, `demo-api`, `demo-postgres` i `demo-traffic`.
+✅ Pet kontejnera: `demo-nginx`, `demo-api`, `demo-postgres`, `demo-traffic` i `demo-dev-ssh`.
 `demo-api` i `demo-postgres` imaju oznaku `(healthy)`.
+
+Ako nema `demo-dev-ssh`, u `server/.env` nedostaje redak `COMPOSE_FILE` iz
+[koraka 3](#3-konfiguracija).
 
 Redoslijed pokretanja nije slučajan. API čeka da baza bude spremna, nginx čeka API, a generator
 prometa čeka nginx. Ako se `demo-api` ne pokaže kao `healthy`, pogledaj
@@ -276,7 +304,108 @@ incident s uzrokom `postgres`.
 
 Ako scenarij prekineš s Ctrl+C, baza se svejedno ponovno pokreće.
 
-## 9. Gašenje i čišćenje
+## 9. LogSentry preko SSH-a
+
+Sve naredbe u ovom koraku pokreću se iz korijena repozitorija. Prije toga provjeri da se SSH
+prijava uopće može dogoditi:
+
+```bash
+ssh -i ~/.ssh/logsentry_dev -p 2222 logsentry@127.0.0.1 sudo -n docker ps
+```
+
+✅ Pita te jednom želiš li zapamtiti ključ servera (`yes`), a zatim ispiše popis kontejnera.
+
+**Konfiguracija alata.** Naredba `init` pita za adresu, port, korisnika i ključ. Zadane
+vrijednosti već odgovaraju lokalnom `dev-ssh`-u, pa samo pritišći Enter:
+
+```bash
+.venv/bin/logsentry init
+```
+
+✅ `Profil local spremljen u ~/.config/logsentry/config.toml`. Sve postavke s objašnjenjima su u
+[config.example.toml](config.example.toml).
+
+**Provjera servera.**
+
+```bash
+.venv/bin/logsentry server test
+```
+
+✅ Svi retci imaju kvačicu, uključujući `Najmanja prava: docker stop je odbijen`. To znači da
+korisnik `logsentry` smije čitati logove, ali ne i gasiti kontejnere.
+
+```bash
+.venv/bin/logsentry server status
+```
+
+✅ Tablica kontejnera, log datoteka s veličinom i zauzeće diska.
+
+**Preuzimanje logova.** Prvi `fetch` čita cijelu dostupnu povijest, a svaki sljedeći samo nove
+retke:
+
+```bash
+.venv/bin/logsentry fetch
+```
+
+✅ Tablica s brojem novih zapisa za izvore `app`, `nginx` i `api-stdout`. Pokreni ga još jednom:
+brojevi su mali (samo ono što je stiglo u međuvremenu), a nikad se ne ponavljaju stari zapisi.
+
+**Pretraga.** Prvo napravi grešku s tracebackom (korak 5) i skeniranje (korak 7), pa `fetch`:
+
+```bash
+curl -s "http://localhost/reports/average?days=0" > /dev/null
+```
+
+```bash
+.venv/bin/logsentry fetch
+```
+
+```bash
+.venv/bin/logsentry search --level error
+```
+
+✅ Greške iz sva tri izvora: `Unhandled error on GET /reports/average` iz aplikacije i
+`-> 500` iz nginxa.
+
+```bash
+.venv/bin/logsentry search ZeroDivisionError -s api-stdout -n 1 -d
+```
+
+✅ Jedan zapis s cijelim tracebackom ispod. Traceback od dvadesetak redaka spremljen je kao
+**jedan** zapis, a ne kao dvadeset.
+
+```bash
+.venv/bin/logsentry search wp-admin -s nginx --since 1h
+```
+
+✅ Zahtjevi skenera s adrese `203.0.113.x`.
+
+**Statistika.**
+
+```bash
+.venv/bin/logsentry stats
+```
+
+```bash
+.venv/bin/logsentry stats --by status -s nginx
+```
+
+```bash
+.venv/bin/logsentry stats --by hour --since 24h
+```
+
+✅ Pregled po izvorima i razinama, stupci po HTTP statusu i graf zapisa po satu.
+
+**Integracijski testovi.** Testiraju SSH sloj na `dev-ssh`-u: prava korisnika, odbijanje krivog
+ključa, rotaciju log datoteke u `.gz` preko SFTP-a i `docker logs` bez duplikata.
+
+```bash
+LOGSENTRY_IT_KEY=~/.ssh/logsentry_dev LOGSENTRY_IT_LOG_DIR=server/logs .venv/bin/pytest tests/integration -v
+```
+
+✅ `4 passed`.
+
+## 10. Gašenje i čišćenje
 
 Iz mape `server/`:
 
@@ -320,6 +449,25 @@ docker compose ps postgres
 Scenarij je pokrenut kroz `docker compose run`. Pokreni ga izravno s `python3`, kao u
 [koraku 8](#8-ispad-baze).
 
+**`Found orphan containers ([demo-dev-ssh])`**
+Naredba je pokrenuta bez `docker-compose.dev.yml`. Dodaj redak `COMPOSE_FILE` u `server/.env`,
+kao u [koraku 3](#3-konfiguracija).
+
+**`mounts denied` za `logsentry_dev.pub`**
+Docker Desktop ne vidi mapu u kojoj je ključ. Ključ mora biti u home direktoriju; drugu putanju
+zadaješ s `LOGSENTRY_DEV_PUBKEY` u `server/.env`.
+
+**`ključ servera … ne odgovara zapamćenom`**
+Kontejner `dev-ssh` je ponovno izgrađen i dobio je novi ključ servera. Ukloni stari:
+
+```bash
+ssh-keygen -R "[127.0.0.1]:2222" -f ~/.config/logsentry/known_hosts
+```
+
+```bash
+ssh-keygen -R "[127.0.0.1]:2222"
+```
+
 **Nema novih redaka u logovima**
 Provjeri radi li generator prometa:
 
@@ -330,5 +478,16 @@ docker logs --tail 5 demo-traffic
 ## Sljedeći korak
 
 Kad sve ovo radi lokalno, ista aplikacija postavlja se na VPS prema
-[server/setup.md](server/setup.md). Tamo se dodaju stvari koje lokalno nemaju smisla: zaštita SSH-a,
-vatrozid, poseban korisnik `logsentry` s pravom samo na čitanje i rotacija `access.log`.
+[server/setup.md](server/setup.md). Tamo se dodaju stvari koje lokalno nemaju smisla: vatrozid i
+rotacija `access.log`. Zaštita SSH-a i korisnik `logsentry` s pravom samo na čitanje već su
+isprobani na `dev-ssh`-u, s istim postavkama.
+
+Alatu se zatim doda profil za VPS, a lokalni profil ostaje:
+
+```bash
+.venv/bin/logsentry init --append --profile vps --host ADRESA --port 22 --key ~/.ssh/logsentry --host-key-policy strict
+```
+
+```bash
+.venv/bin/logsentry --profile vps server test
+```

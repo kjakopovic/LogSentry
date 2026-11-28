@@ -1,0 +1,53 @@
+# Primjer konfiguracije alata LogSentry s objašnjenjem svih postavki.
+# Alat je traži u ~/.config/logsentry/config.toml (ili --config / LOGSENTRY_CONFIG).
+# Najlakše ju je napraviti naredbom `logsentry init`.
+
+# Profil koji se koristi kad nije zadan s --profile.
+default_profile = "local"
+
+# --- Lokalni razvoj: dev-ssh kontejner iz server/docker-compose.dev.yml ---
+[profiles.local]
+transport = "ssh"                  # "ssh" ili "local" (alat radi izravno na serveru)
+host = "127.0.0.1"
+port = 2222
+user = "logsentry"
+key_file = "~/.ssh/logsentry_dev"  # privatni ključ; javni je u kontejneru
+# "strict": server mora već biti u known_hosts.
+# "accept-new": prvi ključ servera se zapamti, promijenjeni se odbija (kao ssh accept-new).
+host_key_policy = "accept-new"
+# known_hosts = "~/.config/logsentry/known_hosts"   # zadano
+# database = "~/.local/share/logsentry/local.db"   # zadano: <XDG_DATA_HOME>/logsentry/<profil>.db
+docker_command = "sudo -n docker"  # sudo -n: bez lozinke, inače odmah greška umjesto čekanja
+connect_timeout = 10
+
+# Svaki izvor ima jedinstveno ime, vrstu (file ili docker) i parser (nginx, json, python_text).
+# container je logičko ime servisa po kojem se zapisi mogu filtrirati (search -c api).
+[[profiles.local.sources]]
+name = "app"
+type = "file"
+path = "/var/log/demoapp/app.log"
+parser = "json"
+container = "api"
+
+[[profiles.local.sources]]
+name = "nginx"
+type = "file"
+path = "/var/log/demoapp/access.log"
+parser = "nginx"
+container = "nginx"
+
+[[profiles.local.sources]]
+name = "api-stdout"
+type = "docker"
+docker_name = "demo-api"           # ime kontejnera za `docker logs`
+parser = "python_text"
+container = "api"
+
+# --- Pravi server (dodaje se s `logsentry init --append --profile vps ...`) ---
+# [profiles.vps]
+# host = "203.0.113.10"
+# port = 22
+# user = "logsentry"
+# key_file = "~/.ssh/logsentry"
+# host_key_policy = "strict"
+# ... isti izvori kao gore

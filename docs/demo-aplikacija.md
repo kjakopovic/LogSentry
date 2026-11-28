@@ -13,7 +13,7 @@ Zato projekt ima dva dijela:
 
 | Dio | Mapa | Stanje |
 |---|---|---|
-| **Alat LogSentry**, koji se pokreće na tvom računalu | `logsentry/` | Zasad samo kostur i naredba `--version` |
+| **Alat LogSentry**, koji se pokreće na tvom računalu | `logsentry/` | Veza, preuzimanje, parseri, baza i pretraga |
 | **Demo aplikacija**, koja radi na serveru i proizvodi logove | `server/` | Gotova |
 
 Ovaj dokument opisuje drugi dio.
@@ -181,9 +181,8 @@ Neće. `app.log` se rotira pri 5 MB, `access.log` jednom dnevno uz čuvanje 14 d
 
 ```text
 LogSentry/
-├── logsentry/                 alat (zasad kostur)
-│   └── cli.py                 ulazna točka, naredba --version
-├── tests/test_cli.py          prvi test
+├── logsentry/                 alat (vidi README.md)
+├── tests/                     testovi alata
 ├── pyproject.toml             ovisnosti i postavke alata
 └── server/
     ├── docker-compose.yml     opis sva četiri kontejnera
@@ -241,5 +240,6 @@ docker compose down -v
 
 ## Što slijedi
 
-Sljedeći korak je sam alat: konfiguracija, SSH veza i naredba `fetch`, koja preuzima ove logove
-sa servera u lokalnu bazu. Parseri će zatim razumjeti tri formata opisana u ovom dokumentu.
+Alat već preuzima ove logove u lokalnu bazu i razumije sva tri formata opisana u ovom
+dokumentu (vidi [README.md](../README.md)). Sljedeće su praćenje uživo, upitni jezik i detektori,
+koji će u ovim logovima prepoznavati napade i ispad baze.

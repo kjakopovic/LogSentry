@@ -1,10 +1,72 @@
-from typing import Annotated
+import re
+import sys
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Annotated, NoReturn
 
+import plotext as plt
 import typer
+from rich.console import Console
+from rich.table import Table
+from rich.text import Text
 
 from logsentry import __version__
+from logsentry.config import (
+    HOST_KEY_POLICIES,
+    ConfigError,
+    Profile,
+    default_config_path,
+    load_config,
+    render_config,
+)
+from logsentry.fetch import fetch_sources
+from logsentry.model import Level, LogEvent
+from logsentry.server import Outcome, human_size, run_checks, server_status
+from logsentry.storage import GROUP_BY, Database, EventFilter
+from logsentry.timeutil import parse_time_spec
+from logsentry.transport import TransportError, open_transport
 
 app = typer.Typer(help="Nadzor i analiza logova udaljenog servera.", no_args_is_help=True)
+server_app = typer.Typer(help="Provjera veze i stanja servera.", no_args_is_help=True)
+app.add_typer(server_app, name="server")
+
+console = Console(highlight=False)
+err_console = Console(stderr=True, highlight=False)
+
+LEVEL_STYLES = {
+    Level.UNPARSED: "dim italic",
+    Level.DEBUG: "dim",
+    Level.INFO: "",
+    Level.WARNING: "yellow",
+    Level.ERROR: "red",
+    Level.CRITICAL: "bold red",
+}
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
+OUTCOME_MARKS = {
+    Outcome.OK: "[green]✓[/green]",
+    Outcome.WARNING: "[yellow]![/yellow]",
+    Outcome.FAILED: "[red]✗[/red]",
+}
+
+ConfigOption = Annotated[
+    Path | None,
+    typer.Option(
+        "--config",
+        help="Putanja do config.toml (zadano ~/.config/logsentry/config.toml).",
+        envvar="LOGSENTRY_CONFIG",
+    ),
+]
+ProfileOption = Annotated[
+    str | None, typer.Option("--profile", "-p", help="Profil iz konfiguracije.")
+]
+
+
+class State:
+    config_path: Path | None = None
+    profile_name: str | None = None
+
+
+state = State()
 
 
 def _print_version(value: bool) -> None:
@@ -15,9 +77,436 @@ def _print_version(value: bool) -> None:
 
 @app.callback()
 def main(
+    config: ConfigOption = None,
+    profile: ProfileOption = None,
     version: Annotated[
         bool,
         typer.Option("--version", help="Ispiši verziju.", callback=_print_version, is_eager=True),
     ] = False,
 ) -> None:
-    pass
+    state.config_path = config
+    state.profile_name = profile
+
+
+def fail(message: str) -> NoReturn:
+    err_console.print(f"[red]Greška:[/red] {message}")
+    raise typer.Exit(1)
+
+
+def load_profile() -> Profile:
+    try:
+        return load_config(state.config_path).profile(state.profile_name)
+    except ConfigError as exc:
+        fail(str(exc))
+
+
+def parse_since(value: str | None, option: str) -> datetime | None:
+    if value is None:
+        return None
+    try:
+        return parse_time_spec(value)
+    except ValueError as exc:
+        fail(f"{option}: {exc}")
+
+
+def parse_level(value: str | None) -> Level | None:
+    if value is None:
+        return None
+    try:
+        return Level.from_name(value)
+    except ValueError as exc:
+        fail(f"--level: {exc}")
+
+
+# --- init -----------------------------------------------------------------------------------
+
+
+@app.command()
+def init(
+    profile: Annotated[str, typer.Option(help="Ime profila.")] = "local",
+    host: Annotated[str, typer.Option(help="Adresa servera.")] = "127.0.0.1",
+    port: Annotated[int, typer.Option(help="SSH port.")] = 2222,
+    user: Annotated[str, typer.Option(help="Korisnik na serveru.")] = "logsentry",
+    key: Annotated[str, typer.Option(help="Privatni SSH ključ.")] = "~/.ssh/logsentry_dev",
+    host_key_policy: Annotated[
+        str, typer.Option(help="strict ili accept-new (zapamti ključ servera pri prvom spajanju).")
+    ] = "accept-new",
+    log_dir: Annotated[str, typer.Option(help="Direktorij s logovima na serveru.")] = (
+        "/var/log/demoapp"
+    ),
+    append: Annotated[
+        bool, typer.Option("--append", help="Dodaj profil u postojeću konfiguraciju.")
+    ] = False,
+    force: Annotated[
+        bool, typer.Option("--force", help="Prepiši postojeću konfiguraciju.")
+    ] = False,
+    yes: Annotated[
+        bool, typer.Option("--yes", "-y", help="Ne pitaj, koristi zadane vrijednosti i opcije.")
+    ] = False,
+) -> None:
+    """Napravi config.toml s profilom za demo aplikaciju."""
+    path = state.config_path or default_config_path()
+    if path.exists() and not (append or force):
+        fail(f"{path} već postoji. Koristi --append za novi profil ili --force za prepisivanje.")
+
+    if not yes:
+        console.print(f"Konfiguracija će biti spremljena u [bold]{path}[/bold].\n")
+        profile = typer.prompt("Ime profila", default=profile)
+        host = typer.prompt("Adresa servera", default=host)
+        port = typer.prompt("SSH port", default=port, type=int)
+        user = typer.prompt("Korisnik", default=user)
+        key = typer.prompt("Privatni SSH ključ", default=key)
+        log_dir = typer.prompt("Direktorij s logovima na serveru", default=log_dir)
+
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", profile):
+        fail("ime profila smije sadržavati samo slova, brojke, - i _")
+    if host_key_policy not in HOST_KEY_POLICIES:
+        fail(f"--host-key-policy mora biti jedno od: {', '.join(HOST_KEY_POLICIES)}")
+
+    existing = path.read_text(encoding="utf-8") if append and path.exists() else ""
+    if existing and re.search(rf"^\[profiles\.{re.escape(profile)}\]", existing, re.MULTILINE):
+        fail(f"profil {profile!r} već postoji u {path}")
+
+    text = render_config(
+        profile=profile,
+        host=host,
+        port=port,
+        user=user,
+        key_file=key,
+        host_key_policy=host_key_policy,
+        log_dir=log_dir.rstrip("/"),
+        header=not existing,
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(existing.rstrip("\n") + "\n" + text if existing else text, encoding="utf-8")
+    console.print(f"[green]✓[/green] Profil [bold]{profile}[/bold] spremljen u {path}")
+    console.print("Sljedeći korak: [bold]logsentry server test[/bold]")
+
+
+# --- server ---------------------------------------------------------------------------------
+
+
+@server_app.command("test")
+def server_test() -> None:
+    """Provjeri vezu, čitanje logova, pristup Dockeru i najmanja prava."""
+    profile = load_profile()
+    with console.status(f"Provjeravam profil {profile.name}…"):
+        checks = run_checks(profile)
+
+    table = Table(show_header=False, box=None, padding=(0, 1))
+    for check in checks:
+        table.add_row(OUTCOME_MARKS[check.outcome], check.name, Text(check.details, style="dim"))
+    console.print(table)
+    if any(check.outcome is Outcome.FAILED for check in checks):
+        raise typer.Exit(1)
+
+
+@server_app.command("status")
+def server_status_command() -> None:
+    """Stanje kontejnera, log datoteka i diska na serveru."""
+    profile = load_profile()
+    try:
+        with open_transport(profile) as transport:
+            status = server_status(profile, transport)
+    except TransportError as exc:
+        fail(str(exc))
+
+    if status.docker_error:
+        err_console.print(f"[yellow]Docker:[/yellow] {status.docker_error}")
+    else:
+        containers = Table(title="Kontejneri", title_justify="left")
+        containers.add_column("Ime")
+        containers.add_column("Stanje")
+        containers.add_column("Status")
+        containers.add_column("Slika", style="dim")
+        for c in status.containers:
+            color = "green" if c.state == "running" else "red"
+            containers.add_row(c.name, f"[{color}]{c.state}[/{color}]", c.status, c.image)
+        console.print(containers)
+
+    files = Table(title="Log datoteke", title_justify="left")
+    files.add_column("Izvor")
+    files.add_column("Putanja")
+    files.add_column("Veličina", justify="right")
+    files.add_column("Zadnja izmjena")
+    files.add_column("Arhive", justify="right")
+    for f in status.files:
+        modified = (
+            _ago(datetime.fromtimestamp(f.modified, UTC)) if f.modified else "[red]ne postoji[/red]"
+        )
+        size = human_size(f.size) if f.size is not None else "-"
+        files.add_row(f.source, f.path, size, modified, str(f.archives))
+    console.print(files)
+    if status.disk:
+        console.print(f"Disk: {status.disk}")
+
+
+# --- fetch ----------------------------------------------------------------------------------
+
+
+@app.command()
+def fetch(
+    source: Annotated[
+        list[str] | None,
+        typer.Option("--source", "-s", help="Samo ovaj izvor (može više puta)."),
+    ] = None,
+    full: Annotated[
+        bool, typer.Option("--full", help="Obriši spremljene zapise i pročitaj sve ispočetka.")
+    ] = False,
+) -> None:
+    """Preuzmi nove zapise sa servera u lokalnu bazu."""
+    profile = load_profile()
+    try:
+        with (
+            console.status(f"Preuzimam logove ({profile.name})…"),
+            open_transport(profile) as transport,
+            Database(profile.database) as db,
+        ):
+            reports = fetch_sources(profile, transport, db, source, full)
+    except (TransportError, ConfigError) as exc:
+        fail(str(exc))
+
+    table = Table()
+    table.add_column("Izvor")
+    table.add_column("Novih zapisa", justify="right")
+    table.add_column("Napomene")
+    for report in reports:
+        notes = [f"[red]{report.error}[/red]"] if report.error else []
+        if report.deleted:
+            notes.append(f"obrisano {report.deleted} starih")
+        notes += [f"[yellow]{w}[/yellow]" for w in report.warnings]
+        table.add_row(report.source, f"{report.events:,}", "\n".join(notes))
+    console.print(table)
+    console.print(f"[dim]Baza: {profile.database}[/dim]")
+    if any(report.error for report in reports):
+        raise typer.Exit(1)
+
+
+# --- search ---------------------------------------------------------------------------------
+
+SourceFilter = Annotated[
+    list[str] | None, typer.Option("--source", "-s", help="Samo ovaj izvor (može više puta).")
+]
+ContainerFilter = Annotated[
+    list[str] | None,
+    typer.Option("--container", "-c", help="Samo ovaj kontejner (može više puta)."),
+]
+SinceOption = Annotated[
+    str | None, typer.Option(help="Od kada: 30m, 2h, 7d ili datum (2026-11-19T10:00), u UTC-u.")
+]
+
+
+@app.command()
+def search(
+    text: Annotated[
+        str | None, typer.Argument(help="Riječi koje zapis mora sadržavati (sve).")
+    ] = None,
+    level: Annotated[
+        str | None, typer.Option("--level", "-l", help="Najniža razina, npr. warning ili error.")
+    ] = None,
+    since: SinceOption = None,
+    until: Annotated[str | None, typer.Option(help="Do kada, isti oblik kao --since.")] = None,
+    source: SourceFilter = None,
+    container: ContainerFilter = None,
+    limit: Annotated[int, typer.Option("--limit", "-n", help="Najviše zapisa.", min=1)] = 50,
+    details: Annotated[
+        bool, typer.Option("--details", "-d", help="Prikaži traceback i dodatna polja.")
+    ] = False,
+    raw: Annotated[
+        bool, typer.Option("--raw", help="Ispiši izvorne retke, npr. za grep ili datoteku.")
+    ] = False,
+) -> None:
+    """Pretraži spremljene zapise. Vremena su u UTC-u."""
+    profile = load_profile()
+    flt = EventFilter(
+        text=text,
+        min_level=parse_level(level),
+        since=parse_since(since, "--since"),
+        until=parse_since(until, "--until"),
+        sources=source or [],
+        containers=container or [],
+    )
+    with Database(profile.database) as db:
+        events = db.search(flt, limit)
+        total = db.count(flt) if len(events) == limit else len(events)
+
+    if raw:
+        for event in events:
+            typer.echo(event.raw)
+        return
+
+    if not events:
+        console.print(
+            "[dim]Nema zapisa za zadane uvjete. Jesi li pokrenuo `logsentry fetch`?[/dim]"
+        )
+        return
+    for event in events:
+        console.print(format_event(event))
+        if details:
+            _print_details(event)
+    shown = f"Prikazano {len(events)} od {total:,} zapisa"
+    console.print(f"[dim]{shown}{' (najnovijih)' if total > len(events) else ''}.[/dim]")
+
+
+def format_event(event: LogEvent) -> Text:
+    style = LEVEL_STYLES[event.level]
+    line = Text()
+    line.append(event.ts.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3], style="dim")
+    line.append(" ")
+    line.append(f"{event.level.name:<8}", style=style or "default")
+    line.append(f" {event.source:<11} ", style="cyan")
+    line.append(event.message, style=style)
+    if event.level >= Level.ERROR and (error := event.extra.get("error")):
+        if error not in event.message:
+            line.append(f"  ({error})", style="dim")
+    return line
+
+
+def _print_details(event: LogEvent) -> None:
+    trace = event.extra.get("traceback") or event.extra.get("exception")
+    if trace:
+        console.print(Text(trace, style="dim"), soft_wrap=True)
+    fields = {
+        k: v for k, v in event.extra.items() if k not in ("traceback", "exception") and v != ""
+    }
+    if event.container:
+        fields = {"container": event.container, **fields}
+    if fields:
+        console.print(Text("    " + "  ".join(f"{k}={v}" for k, v in fields.items()), style="dim"))
+
+
+# --- stats ----------------------------------------------------------------------------------
+
+
+@app.command()
+def stats(
+    by: Annotated[
+        str | None,
+        typer.Option(
+            help=f"Grupiranje: {', '.join(GROUP_BY)}. Bez toga: pregled po izvorima. "
+            "Za HTTP statuse dodaj -s nginx, jer status bilježi i aplikacija."
+        ),
+    ] = None,
+    level: Annotated[str | None, typer.Option("--level", "-l", help="Najniža razina.")] = None,
+    since: SinceOption = None,
+    source: SourceFilter = None,
+    container: ContainerFilter = None,
+    top: Annotated[int, typer.Option(help="Najviše redaka za --by error i status.")] = 15,
+) -> None:
+    """Statistika spremljenih zapisa, s grafom u terminalu."""
+    if by is not None and by not in GROUP_BY:
+        fail(f"--by mora biti jedno od: {', '.join(GROUP_BY)}")
+    profile = load_profile()
+    flt = EventFilter(
+        min_level=parse_level(level),
+        since=parse_since(since, "--since"),
+        sources=source or [],
+        containers=container or [],
+    )
+    with Database(profile.database) as db:
+        if by is None:
+            _print_overview(db, flt)
+            return
+        rows = db.group_counts(by, flt, limit=top if by in ("status", "error") else None)
+
+    if not rows:
+        console.print("[dim]Nema zapisa za zadane uvjete.[/dim]")
+        return
+    if by == "hour":
+        _plot_hours(rows, flt.since)
+    else:
+        labels = [Level(key).name if by == "level" else str(key) for key, _ in rows]
+        _plot_categories(labels, [n for _, n in rows], f"Zapisi po: {by}")
+
+
+def _print_overview(db: Database, flt: EventFilter) -> None:
+    summaries = db.source_summaries()
+    if not summaries:
+        console.print("[dim]Baza je prazna. Pokreni `logsentry fetch`.[/dim]")
+        return
+    table = Table(title="Izvori", title_justify="left")
+    table.add_column("Izvor")
+    table.add_column("Zapisa", justify="right")
+    table.add_column("Od")
+    table.add_column("Do")
+    table.add_column("Zadnji fetch")
+    for s in summaries:
+        table.add_row(
+            s.source,
+            f"{s.events:,}",
+            _fmt(s.first),
+            _fmt(s.last),
+            _ago(s.fetched_at) if s.fetched_at else "-",
+        )
+    console.print(table)
+
+    rows = db.group_counts("level", flt)
+    total = sum(n for _, n in rows) or 1
+    levels = Table(title="Po razini", title_justify="left")
+    levels.add_column("Razina")
+    levels.add_column("Zapisa", justify="right")
+    levels.add_column("Udio", justify="right")
+    for key, n in sorted(rows, key=lambda row: -row[0]):
+        lvl = Level(key)
+        levels.add_row(Text(lvl.name, style=LEVEL_STYLES[lvl]), f"{n:,}", f"{n / total:.1%}")
+    console.print(levels)
+
+
+def _plot_categories(labels: list[str], values: list[int], title: str) -> None:
+    labels = [label if len(label) <= 50 else label[:49] + "…" for label in labels]
+    label_width = max(len(label) for label in labels)
+    number_width = len(f"{max(values):,}")
+    bar_width = max(10, min(console.width, 110) - label_width - number_width - 4)
+    console.print(f"[bold]{title}[/bold]")
+    for label, value in zip(labels, values, strict=True):
+        length = max(1, round(value / max(values) * bar_width))
+        console.print(
+            f"{label:<{label_width}}  [blue]{'█' * length}[/blue] {value:,}", soft_wrap=True
+        )
+
+
+def _plot_hours(rows: list[tuple[str, int]], since: datetime | None) -> None:
+    counts = dict(rows)
+    first = datetime.fromisoformat(rows[0][0]).replace(tzinfo=UTC)
+    if since is not None:
+        first = max(first, since.replace(minute=0, second=0, microsecond=0))
+    last = datetime.fromisoformat(rows[-1][0]).replace(tzinfo=UTC)
+
+    # Sati bez zapisa također se prikazuju, s nulom, da graf ne skriva tišinu.
+    hours = []
+    current = first
+    while current <= last:
+        hours.append(current)
+        current += timedelta(hours=1)
+    if len(hours) > 72:
+        console.print("[yellow]Raspon je dulji od 72 sata, prikazujem zadnja 72.[/yellow]")
+        hours = hours[-72:]
+
+    values = [counts.get(h.strftime("%Y-%m-%dT%H"), 0) for h in hours]
+    labels = [h.strftime("%d.%m. %Hh") for h in hours]
+    plt.clear_figure()
+    plt.bar(labels, values)
+    plt.title("Zapisi po satu (UTC)")
+    plt.plotsize(min(console.width, 120), 20)
+    plt.theme("clear")
+    step = max(1, len(labels) // 8)
+    plt.xticks(list(range(1, len(labels) + 1, step)), labels[::step])
+    chart = plt.build()
+    if not sys.stdout.isatty():
+        chart = ANSI_ESCAPE.sub("", chart)
+    sys.stdout.write(chart + "\n")
+
+
+def _fmt(ts: datetime | None) -> str:
+    return ts.strftime("%Y-%m-%d %H:%M") if ts else "-"
+
+
+def _ago(ts: datetime) -> str:
+    seconds = int((datetime.now(UTC) - ts).total_seconds())
+    if seconds < 60:
+        return f"prije {max(seconds, 0)} s"
+    if seconds < 3600:
+        return f"prije {seconds // 60} min"
+    if seconds < 86400:
+        return f"prije {seconds // 3600} h"
+    return f"prije {seconds // 86400} d"
