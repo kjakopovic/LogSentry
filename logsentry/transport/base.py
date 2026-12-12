@@ -9,6 +9,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import BinaryIO, Self
+from urllib.parse import urlsplit
 
 
 class TransportError(Exception):
@@ -30,6 +31,29 @@ class CommandResult:
     @property
     def ok(self) -> bool:
         return self.exit_code == 0
+
+
+@dataclass(frozen=True, slots=True)
+class HttpResponse:
+    status: int
+    body: str
+
+
+def http_request(url: str) -> tuple[str, int, bytes]:
+    """Adresa i sirovi HTTP/1.0 zahtjev. HTTP/1.0 jer server tada sam zatvara vezu."""
+    parts = urlsplit(url)
+    host, port = parts.hostname or "127.0.0.1", parts.port or 80
+    path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+    request = f"GET {path} HTTP/1.0\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
+    return host, port, request.encode("ascii")
+
+
+def parse_http_response(raw: bytes) -> HttpResponse:
+    head, _, body = raw.partition(b"\r\n\r\n")
+    status_line = head.split(b"\r\n", 1)[0].split()
+    if len(status_line) < 2 or not status_line[1].isdigit():
+        raise TransportError("odgovor nije HTTP")
+    return HttpResponse(int(status_line[1]), body.decode("utf-8", errors="replace"))
 
 
 class RemoteProcess(ABC):
@@ -65,7 +89,13 @@ class Transport(ABC):
     def open(self, path: str) -> BinaryIO: ...
 
     @abstractmethod
-    def start(self, command: Sequence[str]) -> RemoteProcess: ...
+    def start(self, command: Sequence[str], follow: bool = False) -> RemoteProcess:
+        """Pokreće naredbu. `follow` označava naredbu bez kraja (docker logs -f), koju
+        treba ugasiti čim se veza prema njoj zatvori."""
+
+    @abstractmethod
+    def http_get(self, url: str, timeout: float = 5.0) -> "HttpResponse":
+        """GET zahtjev prema adresi vidljivoj sa servera (preko SSH-a: kroz tunel)."""
 
     def run(self, command: Sequence[str]) -> CommandResult:
         with self.start(command) as process:

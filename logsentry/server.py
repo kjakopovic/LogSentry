@@ -41,7 +41,58 @@ def run_checks(profile: Profile) -> list[Check]:
         docker_names = [s.docker_name for s in profile.sources if s.type == "docker"]
         if docker_names:
             checks.extend(_check_docker(transport, profile, docker_names))
+        if any(s.type == "events" for s in profile.sources):
+            checks.append(_check_events(transport, profile))
+        if profile.health_url:
+            checks.append(_check_health(transport, profile.health_url))
     return checks
+
+
+def _check_events(transport: Transport, profile: Profile) -> Check:
+    command = [*profile.docker_command, "events", "--since", "1s", "--until", "0s"]
+    result = transport.run(command)
+    if result.ok:
+        return Check("Docker događaji", Outcome.OK, "docker events je dopušten")
+    return Check("Docker događaji", Outcome.FAILED, result.output.strip() or "docker events")
+
+
+@dataclass(frozen=True, slots=True)
+class Health:
+    ok: bool
+    summary: str
+
+
+def fetch_health(transport: Transport, url: str) -> Health:
+    """Stanje aplikacije s internog /health endpointa, kroz tunel."""
+    try:
+        response = transport.http_get(url)
+    except TransportError as exc:
+        return Health(False, f"nedostupan ({exc})")
+    try:
+        data = json.loads(response.body)
+    except json.JSONDecodeError:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    parts = [f"HTTP {response.status}"]
+    parts += [f"{key}: {data[key]}" for key in ("status", "database") if key in data]
+    if "uptime_seconds" in data:
+        parts.append(f"radi {human_duration(float(data['uptime_seconds']))}")
+    return Health(response.status == 200, ", ".join(parts))
+
+
+def _check_health(transport: Transport, url: str) -> Check:
+    health = fetch_health(transport, url)
+    outcome = Outcome.OK if health.ok else Outcome.WARNING
+    return Check("Tunel do /health", outcome, f"{url}: {health.summary}")
+
+
+def human_duration(seconds: float) -> str:
+    if seconds < 120:
+        return f"{seconds:.0f} s"
+    if seconds < 7200:
+        return f"{seconds / 60:.0f} min"
+    return f"{seconds / 3600:.1f} h"
 
 
 def _check_file(transport: Transport, name: str, path: str) -> Check:
@@ -93,6 +144,7 @@ class ContainerInfo:
     state: str
     status: str
     image: str
+    starts: int | None = None  # broj pokretanja u zadnjih sat vremena
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,9 +162,11 @@ class ServerStatus:
     files: list[FileInfo]
     disk: str | None
     docker_error: str | None
+    health: Health | None = None
 
 
 def server_status(profile: Profile, transport: Transport) -> ServerStatus:
+    starts = _recent_starts(transport, profile)
     result = transport.run([*profile.docker_command, "ps", "-a", "--format", "{{json .}}"])
     containers: list[ContainerInfo] = []
     docker_error = None
@@ -123,7 +177,13 @@ def server_status(profile: Profile, transport: Transport) -> ServerStatus:
             except json.JSONDecodeError:
                 continue
             containers.append(
-                ContainerInfo(data["Names"], data["State"], data["Status"], data["Image"])
+                ContainerInfo(
+                    data["Names"],
+                    data["State"],
+                    data["Status"],
+                    data["Image"],
+                    starts.get(data["Names"], 0) if starts is not None else None,
+                )
             )
     else:
         docker_error = result.output.strip() or "docker ps nije uspio"
@@ -157,7 +217,37 @@ def server_status(profile: Profile, transport: Transport) -> ServerStatus:
             fields = lines[-1].split()
             if len(fields) >= 5:
                 disk = f"{fields[2]} od {fields[1]} zauzeto ({fields[4]}), slobodno {fields[3]}"
-    return ServerStatus(containers, files, disk, docker_error)
+    health = fetch_health(transport, profile.health_url) if profile.health_url else None
+    return ServerStatus(containers, files, disk, docker_error, health)
+
+
+def _recent_starts(transport: Transport, profile: Profile) -> dict[str, int] | None:
+    """Koliko se puta koji kontejner pokrenuo u zadnjih sat vremena (None: nije dopušteno).
+
+    Docker pamti samo zadnjih 256 događaja, pa je kod čestih restarta broj donja granica.
+    """
+    result = transport.run(
+        [
+            *profile.docker_command,
+            "events",
+            "--since",
+            "60m",
+            "--until",
+            "0s",
+            "--filter",
+            "type=container",
+            "--filter",
+            "event=start",
+            "--format",
+            "{{.Actor.Attributes.name}}",
+        ]  # fmt: skip
+    )
+    if not result.ok:
+        return None
+    counts: dict[str, int] = {}
+    for name in result.output.split():
+        counts[name] = counts.get(name, 0) + 1
+    return counts
 
 
 def human_size(size: float) -> str:

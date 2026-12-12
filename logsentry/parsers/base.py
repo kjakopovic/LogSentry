@@ -24,6 +24,11 @@ class Parser(ABC):
         """Vrati zapise koji još čekaju na kraj (npr. nedovršen traceback)."""
         return []
 
+    @property
+    def pending(self) -> bool:
+        """Drži li parser zapis koji još nije vratio (čeka moguće nastavke)."""
+        return False
+
     def unparsed(self, line: str, received: datetime | None = None) -> LogEvent:
         """Redak koji parser ne razumije ne odbacuje se, nego se sprema kao UNPARSED."""
         ts = received or self._last_ts or datetime.now(UTC)

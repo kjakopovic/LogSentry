@@ -38,6 +38,10 @@ class PythonTextParser(Parser):
         self._last_ts = event.ts
         return [event]
 
+    @property
+    def pending(self) -> bool:
+        return self._pending is not None
+
     def flush(self) -> list[LogEvent]:
         if self._pending is None:
             return []

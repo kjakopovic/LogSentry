@@ -7,13 +7,14 @@ Svaki profil opisuje kako se spojiti na server i koje izvore logova čitati.
 import os
 import shlex
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from logsentry.parsers import PARSERS
 
-SOURCE_TYPES = ("file", "docker")
+SOURCE_TYPES = ("file", "docker", "events")
 TRANSPORTS = ("ssh", "local")
 HOST_KEY_POLICIES = ("strict", "accept-new")
 
@@ -33,6 +34,34 @@ class SourceConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class DetectorSettings:
+    """Pragovi detektora, iz tablice [detectors] u config.toml. Vremena su u sekundama."""
+
+    # Isti nalaz (detektor + ključ) ne ponavlja se dok ne prođe ovoliko vremena.
+    cooldown: float = 300.0
+    # Nova greška: koliko se od početka povijesti samo uči, bez alerta.
+    new_error_warmup: float = 600.0
+    # Skok grešaka: prag je prosjek + sigma * devijacija, uz barem min_count grešaka u minuti.
+    spike_sigma: float = 3.0
+    spike_alpha: float = 0.3
+    spike_min_count: int = 10
+    spike_warmup_minutes: int = 5
+    # Restart petlja: broj pokretanja kontejnera u prozoru. Tišina: bez ijednog zapisa.
+    restart_window: float = 300.0
+    restart_threshold: int = 3
+    silence: float = 300.0
+    # Brute-force: broj odgovora 401/403 na zadane putanje, po IP adresi, u prozoru.
+    bruteforce_window: float = 60.0
+    bruteforce_threshold: int = 10
+    bruteforce_paths: tuple[str, ...] = ("/login",)
+    # Skeniranje: udio odgovora 404 po IP adresi ili pogoci poznatih osjetljivih putanja.
+    scan_window: float = 60.0
+    scan_min_requests: int = 15
+    scan_not_found_ratio: float = 0.8
+    scan_sensitive_hits: int = 3
+
+
+@dataclass(frozen=True, slots=True)
 class Profile:
     name: str
     transport: str
@@ -46,6 +75,14 @@ class Profile:
     host_key_policy: str = "strict"
     connect_timeout: float = 10.0
     docker_command: tuple[str, ...] = ("sudo", "-n", "docker")
+    # Interni /health endpoint aplikacije, dohvaća se kroz SSH tunel (direct-tcpip).
+    health_url: str | None = None
+    detectors: DetectorSettings = field(default_factory=DetectorSettings)
+
+    @property
+    def http_sources(self) -> frozenset[str]:
+        """Izvori s HTTP zahtjevima (nginx). Detektori napada gledaju samo njih."""
+        return frozenset(s.name for s in self.sources if s.parser == "nginx")
 
     def source(self, name: str) -> SourceConfig:
         for source in self.sources:
@@ -95,9 +132,10 @@ def load_config(path: Path | None = None) -> Config:
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"{path}: neispravan TOML: {exc}") from None
 
+    detectors = _parse_detectors(_as_table(data.get("detectors", {}), "detectors"))
     profiles_data = _require(data, "profiles", dict, "")
     profiles = {
-        name: _parse_profile(name, _as_table(raw, f"profiles.{name}"), path.parent)
+        name: _parse_profile(name, _as_table(raw, f"profiles.{name}"), path.parent, detectors)
         for name, raw in profiles_data.items()
     }
     if not profiles:
@@ -109,7 +147,27 @@ def load_config(path: Path | None = None) -> Config:
     return Config(path=path, default_profile=default, profiles=profiles)
 
 
-def _parse_profile(name: str, data: dict[str, Any], base_dir: Path) -> Profile:
+def _parse_detectors(data: dict[str, Any]) -> DetectorSettings:
+    known = {f.name: f for f in fields(DetectorSettings)}
+    values: dict[str, Any] = {}
+    for key, value in data.items():
+        if key not in known:
+            raise ConfigError(f"detectors.{key}: nepoznata postavka (postoje: {', '.join(known)})")
+        default = known[key].default
+        if isinstance(default, tuple):
+            if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+                raise ConfigError(f"detectors.{key} mora biti lista tekstova")
+            values[key] = tuple(value)
+        elif isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
+            raise ConfigError(f"detectors.{key} mora biti broj veći od 0")
+        else:
+            values[key] = type(default)(value)
+    return DetectorSettings(**values)
+
+
+def _parse_profile(
+    name: str, data: dict[str, Any], base_dir: Path, detectors: DetectorSettings
+) -> Profile:
     where = f"profiles.{name}"
     transport = data.get("transport", "ssh")
     _check_choice(transport, TRANSPORTS, f"{where}.transport")
@@ -148,13 +206,27 @@ def _parse_profile(name: str, data: dict[str, Any], base_dir: Path) -> Profile:
         host_key_policy=policy,
         connect_timeout=float(data.get("connect_timeout", 10)),
         docker_command=tuple(shlex.split(docker_command)),
+        health_url=_check_health_url(data.get("health_url"), where),
+        detectors=detectors,
     )
+
+
+def _check_health_url(value: Any, where: str) -> str | None:
+    if value is None:
+        return None
+    parts = urlsplit(value) if isinstance(value, str) else None
+    if parts is None or parts.scheme != "http" or not parts.hostname:
+        raise ConfigError(f"{where}.health_url mora biti oblika http://host:port/putanja")
+    return value
 
 
 def _parse_source(data: dict[str, Any], where: str) -> SourceConfig:
     name = _require(data, "name", str, where)
     source_type = _require(data, "type", str, where)
     _check_choice(source_type, SOURCE_TYPES, f"{where}.type")
+    if source_type == "events":
+        # Docker događaji (start, die, ...) nisu retci loga, pa nemaju parser.
+        return SourceConfig(name, source_type, "", data.get("container"))
     parser = _require(data, "parser", str, where)
     _check_choice(parser, tuple(PARSERS), f"{where}.parser")
 
@@ -204,6 +276,7 @@ def render_config(
     key_file: str,
     host_key_policy: str,
     log_dir: str = "/var/log/demoapp",
+    health_url: str = "http://api:8000/health",
     header: bool = True,
 ) -> str:
     """Profil za demo aplikaciju iz server/, koji piše `logsentry init`.
@@ -226,6 +299,7 @@ user = "{user}"
 key_file = "{key_file}"
 host_key_policy = "{host_key_policy}"
 docker_command = "sudo -n docker"
+health_url = "{health_url}"
 
 [[profiles.{profile}.sources]]
 name = "app"
@@ -247,5 +321,9 @@ type = "docker"
 docker_name = "demo-api"
 parser = "python_text"
 container = "api"
+
+[[profiles.{profile}.sources]]
+name = "docker-events"
+type = "events"
 """
     )

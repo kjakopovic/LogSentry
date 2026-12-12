@@ -7,23 +7,44 @@ from typing import BinaryIO
 import paramiko
 
 from logsentry.config import Profile, default_config_path
-from logsentry.transport.base import FileStat, RemoteProcess, Transport, TransportError, iter_lines
+from logsentry.transport.base import (
+    FileStat,
+    HttpResponse,
+    RemoteProcess,
+    Transport,
+    TransportError,
+    http_request,
+    iter_lines,
+    parse_http_response,
+)
 
 KEEPALIVE_SECONDS = 15
 
 
 class SSHProcess(RemoteProcess):
-    def __init__(self, transport: paramiko.Transport, command: Sequence[str]) -> None:
+    def __init__(
+        self, transport: paramiko.Transport, command: Sequence[str], follow: bool = False
+    ) -> None:
         try:
             self._channel = transport.open_session(timeout=10)
             # stderr naredbe (npr. greške kontejnera) također su retci loga.
             self._channel.set_combine_stderr(True)
+            if follow:
+                # S terminalom server gasi naredbu (SIGHUP) čim se kanal zatvori. Bez njega
+                # bi `docker logs -f` na serveru ostao raditi do svog sljedećeg ispisa.
+                self._channel.get_pty(term="dumb", width=10000)
             self._channel.exec_command(shlex.join(command))
         except (paramiko.SSHException, OSError) as exc:
             raise TransportError(f"ne mogu pokrenuti naredbu na serveru: {exc}") from exc
 
     def lines(self) -> Iterator[str]:
-        yield from iter_lines(lambda: self._channel.recv(65536))
+        yield from iter_lines(self._recv)
+
+    def _recv(self) -> bytes:
+        try:
+            return self._channel.recv(65536)
+        except (OSError, paramiko.SSHException):
+            return b""  # kanal je zatvoren (kraj praćenja ili prekid veze)
 
     def wait(self) -> int:
         return self._channel.recv_exit_status()
@@ -139,8 +160,29 @@ class SSHTransport(Transport):
             raise TransportError(f"{path}: {exc.strerror or exc}") from exc
         return _PrefetchingFile(file)  # type: ignore[return-value]
 
-    def start(self, command: Sequence[str]) -> RemoteProcess:
-        return SSHProcess(self._transport, command)
+    def start(self, command: Sequence[str], follow: bool = False) -> RemoteProcess:
+        return SSHProcess(self._transport, command, follow)
+
+    def http_get(self, url: str, timeout: float = 5.0) -> HttpResponse:
+        """Tunel: server otvara TCP vezu prema odredištu, a podaci putuju kroz SSH kanal."""
+        host, port, request = http_request(url)
+        try:
+            channel = self._transport.open_channel(
+                "direct-tcpip", (host, port), ("127.0.0.1", 0), timeout=timeout
+            )
+        except (paramiko.SSHException, OSError) as exc:
+            raise TransportError(f"tunel do {host}:{port} nije uspio: {exc}") from exc
+        try:
+            channel.settimeout(timeout)
+            channel.sendall(request)
+            chunks = []
+            while chunk := channel.recv(65536):
+                chunks.append(chunk)
+        except (OSError, paramiko.SSHException) as exc:
+            raise TransportError(f"{host}:{port} ne odgovara: {exc}") from exc
+        finally:
+            channel.close()
+        return parse_http_response(b"".join(chunks))
 
     def close(self) -> None:
         if self._sftp is not None:

@@ -1,9 +1,19 @@
 import os
+import socket
 import subprocess
 from collections.abc import Iterator, Sequence
 from typing import BinaryIO
 
-from logsentry.transport.base import FileStat, RemoteProcess, Transport, TransportError, iter_lines
+from logsentry.transport.base import (
+    FileStat,
+    HttpResponse,
+    RemoteProcess,
+    Transport,
+    TransportError,
+    http_request,
+    iter_lines,
+    parse_http_response,
+)
 
 
 class LocalProcess(RemoteProcess):
@@ -26,8 +36,8 @@ class LocalProcess(RemoteProcess):
         if self._process.poll() is None:
             self._process.kill()
             self._process.wait()
-        if self._process.stdout:
-            self._process.stdout.close()
+        # Cijev se ne zatvara ručno: kod praćenja uživo iz nje još čita druga dretva,
+        # a nakon gašenja procesa ona sama dolazi do kraja.
 
 
 class LocalTransport(Transport):
@@ -56,5 +66,17 @@ class LocalTransport(Transport):
         except OSError as exc:
             raise TransportError(f"{path}: {exc.strerror}") from exc
 
-    def start(self, command: Sequence[str]) -> RemoteProcess:
+    def start(self, command: Sequence[str], follow: bool = False) -> RemoteProcess:
         return LocalProcess(command)
+
+    def http_get(self, url: str, timeout: float = 5.0) -> HttpResponse:
+        host, port, request = http_request(url)
+        try:
+            with socket.create_connection((host, port), timeout=timeout) as conn:
+                conn.sendall(request)
+                chunks = []
+                while chunk := conn.recv(65536):
+                    chunks.append(chunk)
+        except OSError as exc:
+            raise TransportError(f"{host}:{port}: {exc}") from exc
+        return parse_http_response(b"".join(chunks))

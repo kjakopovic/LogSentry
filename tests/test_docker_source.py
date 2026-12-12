@@ -41,7 +41,10 @@ class FakeDocker(Transport):
         self.exit_code = exit_code
         self.commands: list[list[str]] = []
 
-    def start(self, command: Sequence[str]) -> RemoteProcess:
+    def http_get(self, url: str, timeout: float = 5.0):
+        raise NotImplementedError
+
+    def start(self, command: Sequence[str], follow: bool = False) -> RemoteProcess:
         self.commands.append(list(command))
         lines = self.lines
         if "--since" in command:

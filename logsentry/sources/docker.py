@@ -6,6 +6,7 @@ istim ili starijim vremenom preskače, pa ništa nije pročitano dvaput.
 """
 
 import re
+import threading
 from collections.abc import Iterator
 from datetime import UTC, datetime
 
@@ -70,3 +71,64 @@ class DockerSource(Source):
             raise SourceError(f"docker logs {self.config.docker_name}: {details}")
         yield from self.parser.flush()
         self.cursor = {"last_ts": newest} if newest else None
+
+    def follow(
+        self, cursor: Cursor | None, stop: threading.Event, interval: float = 1.0
+    ) -> Iterator[list[LogEvent]]:
+        """`docker logs -f`: retci stižu čim ih kontejner ispiše.
+
+        Naredba završi kad se kontejner ugasi. Tada se nakon `interval` sekundi pokreće
+        ponovno, od zadnje pozicije, pa praćenje preživi restart kontejnera.
+        """
+        since = cursor.get("last_ts") if cursor else None
+        self.cursor = cursor
+        idle = min(interval, 0.5)
+        while not stop.is_set():
+            command = [*self.docker_command, "logs", "--follow", "--timestamps"]
+            if since:
+                command += ["--since", since]
+            command.append(self.config.docker_name or "")
+
+            other_output: list[str] = []
+            last = since
+            got_lines = False
+            for line in self.stream(command, stop, idle):
+                if line is None:
+                    # Tišina: traceback koji je čekao nastavak sigurno je gotov.
+                    events = self.parser.flush()
+                    since = last
+                else:
+                    stamp, _, text = line.partition(" ")
+                    normalized = normalize_docker_ts(stamp)
+                    if normalized is None:
+                        other_output.append(line)
+                        continue
+                    got_lines = True
+                    if since and normalized <= since:
+                        continue
+                    events = self.parser.feed(text, received=docker_ts_to_datetime(normalized))
+                    if not self.parser.pending:
+                        since = normalized
+                    elif events:
+                        # Novi zapis je započeo i čeka nastavak, a sve prije njega je vraćeno.
+                        since = last
+                    last = normalized
+                # Pozicija nikad ne prelazi zapis koji parser još drži, pa se on nakon
+                # prekida ne može izgubiti.
+                self.cursor = {"last_ts": since} if since else None
+                if events:
+                    yield events
+
+            events = self.parser.flush()
+            since = last
+            self.cursor = {"last_ts": since} if since else None
+            if events:
+                yield events
+            if stop.is_set():
+                return
+            if not got_lines and other_output:
+                # Nijedan redak loga, a docker se javio: npr. kontejner ne postoji.
+                raise SourceError(
+                    f"docker logs {self.config.docker_name}: {' '.join(other_output).strip()}"
+                )
+            stop.wait(interval)

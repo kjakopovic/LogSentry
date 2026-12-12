@@ -134,6 +134,13 @@ def init(
     log_dir: Annotated[str, typer.Option(help="Direktorij s logovima na serveru.")] = (
         "/var/log/demoapp"
     ),
+    health_url: Annotated[
+        str,
+        typer.Option(
+            help="Interni /health aplikacije, kako ga vidi server "
+            "(na VPS-u http://127.0.0.1:8000/health)."
+        ),
+    ] = "http://api:8000/health",
     append: Annotated[
         bool, typer.Option("--append", help="Dodaj profil u postojeću konfiguraciju.")
     ] = False,
@@ -175,6 +182,7 @@ def init(
         key_file=key,
         host_key_policy=host_key_policy,
         log_dir=log_dir.rstrip("/"),
+        health_url=health_url,
         header=not existing,
     )
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -218,10 +226,14 @@ def server_status_command() -> None:
         containers.add_column("Ime")
         containers.add_column("Stanje")
         containers.add_column("Status")
+        containers.add_column("Pokretanja (1 h)", justify="right")
         containers.add_column("Slika", style="dim")
         for c in status.containers:
             color = "green" if c.state == "running" else "red"
-            containers.add_row(c.name, f"[{color}]{c.state}[/{color}]", c.status, c.image)
+            starts = "-" if c.starts is None else str(c.starts)
+            if c.starts and c.starts >= profile.detectors.restart_threshold:
+                starts = f"[red]{starts}[/red]"
+            containers.add_row(c.name, f"[{color}]{c.state}[/{color}]", c.status, starts, c.image)
         console.print(containers)
 
     files = Table(title="Log datoteke", title_justify="left")
@@ -239,6 +251,9 @@ def server_status_command() -> None:
     console.print(files)
     if status.disk:
         console.print(f"Disk: {status.disk}")
+    if status.health:
+        mark = OUTCOME_MARKS[Outcome.OK if status.health.ok else Outcome.FAILED]
+        console.print(f"Aplikacija (/health kroz tunel): {mark} {status.health.summary}")
 
 
 # --- fetch ----------------------------------------------------------------------------------

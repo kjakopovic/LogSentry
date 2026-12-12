@@ -2,6 +2,7 @@ from logsentry.config import Profile
 from logsentry.transport.base import (
     CommandResult,
     FileStat,
+    HttpResponse,
     RemoteProcess,
     Transport,
     TransportError,
@@ -21,6 +22,7 @@ def open_transport(profile: Profile) -> Transport:
 __all__ = [
     "CommandResult",
     "FileStat",
+    "HttpResponse",
     "LocalTransport",
     "RemoteProcess",
     "Transport",

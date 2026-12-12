@@ -18,6 +18,9 @@ host_key_policy = "accept-new"
 # known_hosts = "~/.config/logsentry/known_hosts"   # zadano
 # database = "~/.local/share/logsentry/local.db"   # zadano: <XDG_DATA_HOME>/logsentry/<profil>.db
 docker_command = "sudo -n docker"  # sudo -n: bez lozinke, inače odmah greška umjesto čekanja
+# Interni /health aplikacije, kako ga vidi server. Alat ga dohvaća kroz SSH tunel, jer
+# izvana nije dostupan. U dev-ssh kontejneru je to api:8000, na VPS-u 127.0.0.1:8000.
+health_url = "http://api:8000/health"
 connect_timeout = 10
 
 # Svaki izvor ima jedinstveno ime, vrstu (file ili docker) i parser (nginx, json, python_text).
@@ -43,6 +46,12 @@ docker_name = "demo-api"           # ime kontejnera za `docker logs`
 parser = "python_text"
 container = "api"
 
+# Događaji kontejnera iz `docker events` (start, die, health_status...). Nema parser.
+# Iz njih detektor prepoznaje restart petlju.
+[[profiles.local.sources]]
+name = "docker-events"
+type = "events"
+
 # --- Pravi server (dodaje se s `logsentry init --append --profile vps ...`) ---
 # [profiles.vps]
 # host = "203.0.113.10"
@@ -50,4 +59,30 @@ container = "api"
 # user = "logsentry"
 # key_file = "~/.ssh/logsentry"
 # host_key_policy = "strict"
+# health_url = "http://127.0.0.1:8000/health"
 # ... isti izvori kao gore
+
+# --- Pragovi detektora (vrijede za sve profile). Ovo su zadane vrijednosti. ---
+# Vremena su u sekundama. Niži prag znači raniji alert, ali i više lažnih.
+[detectors]
+cooldown = 300               # isti nalaz (detektor + ključ) ne ponavlja se 5 minuta
+
+new_error_warmup = 600       # nova greška: prvih 10 min povijesti se samo uči
+
+spike_sigma = 3.0            # skok grešaka: prag = prosjek + 3 * devijacija (EWMA po minuti)
+spike_alpha = 0.3            # koliko brzo prosjek prati nove minute (0-1)
+spike_min_count = 10         # ispod toliko grešaka u minuti nikad nije skok
+spike_warmup_minutes = 5     # prvih 5 minuta se samo uči
+
+restart_window = 300         # restart petlja: 3 pokretanja kontejnera u 5 minuta
+restart_threshold = 3
+silence = 300                # tišina: izvor bez zapisa 5 min dok ostali pišu
+
+bruteforce_window = 60       # brute-force: 10 odgovora 401/403 na /login u 60 s, po adresi
+bruteforce_threshold = 10
+bruteforce_paths = ["/login"]
+
+scan_window = 60             # skeniranje, po adresi u 60 s:
+scan_min_requests = 15       #   barem 15 zahtjeva od kojih 80 % vraća 404,
+scan_not_found_ratio = 0.8
+scan_sensitive_hits = 3      #   ili 3 različite osjetljive putanje (/.env, /wp-admin...)

@@ -13,6 +13,8 @@ pod /var/log/demoapp, gdje je ta mapa montirana samo za čitanje.
 import gzip
 import os
 import subprocess
+import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -20,7 +22,8 @@ import pytest
 
 from logsentry.config import Profile, SourceConfig
 from logsentry.parsers import create_parser
-from logsentry.sources import DockerSource, FileSource
+from logsentry.sources import DockerSource, EventsSource, FileSource
+from logsentry.sources.docker import normalize_docker_ts
 from logsentry.transport import TransportError
 from logsentry.transport.ssh import SSHTransport
 
@@ -127,3 +130,45 @@ def test_docker_logs_without_duplicates(ssh: SSHTransport) -> None:
     again, _ = read(cursor)
     seen = {(e.ts, e.message) for e in events}
     assert not seen & {(e.ts, e.message) for e in again}
+
+
+def test_tunnel_reaches_internal_health(ssh: SSHTransport) -> None:
+    # /health nije dostupan izvana (nginx vraća 404), nego samo kroz SSH tunel.
+    response = ssh.http_get("http://api:8000/health")
+    assert response.status in (200, 503)
+    assert '"uptime_seconds"' in response.body
+
+    # sshd dopušta tunel samo do api:8000 (PermitOpen).
+    with pytest.raises(TransportError, match="tunel"):
+        ssh.http_get("http://postgres:5432/")
+
+
+def test_docker_events_history(ssh: SSHTransport) -> None:
+    source = EventsSource(
+        SourceConfig("docker-events", "events", ""), ssh, ("sudo", "-n", "docker")
+    )
+    events = list(source.read(None))
+    assert all(
+        e.extra["action"] in ("start", "die", "stop", "restart", "oom", "health_status")
+        for e in events
+    )
+    assert list(EventsSource(source.config, ssh, source.docker_command).read(source.cursor)) == []
+
+
+def test_follow_streams_and_leaves_no_process_behind(ssh: SSHTransport) -> None:
+    config = SourceConfig("api-stdout", "docker", "python_text", "api", docker_name="demo-api")
+    parser = create_parser("python_text", "api-stdout", "api")
+    source = DockerSource(config, ssh, parser, ("sudo", "-n", "docker"))
+    start = list(DockerSource(config, ssh, parser, ("sudo", "-n", "docker")).read(None))
+    stop = threading.Event()
+    threading.Timer(15, stop.set).start()
+
+    cursor = {"last_ts": normalize_docker_ts(start[-1].ts.strftime("%Y-%m-%dT%H:%M:%S.%fZ"))}
+    for events in source.follow(cursor, stop, interval=0.5):
+        assert events
+        stop.set()  # dovoljan je prvi novi zapis (generator prometa radi stalno)
+
+    time.sleep(1)
+    # Traži se baš naredba ovog testa (po njezinoj poziciji), jer usporedno može raditi `watch`.
+    leftovers = ssh.run(["sh", "-c", f"ps -o args | grep -e '{cursor['last_ts']}' | grep -v grep"])
+    assert leftovers.output.strip() == ""
