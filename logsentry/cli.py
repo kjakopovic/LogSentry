@@ -1,5 +1,6 @@
 import re
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, NoReturn
@@ -11,6 +12,7 @@ from rich.table import Table
 from rich.text import Text
 
 from logsentry import __version__
+from logsentry.analysis import analyze_history
 from logsentry.config import (
     HOST_KEY_POLICIES,
     ConfigError,
@@ -19,16 +21,20 @@ from logsentry.config import (
     load_config,
     render_config,
 )
+from logsentry.detectors import DETECTORS, Engine, template
 from logsentry.fetch import fetch_sources
-from logsentry.model import Level, LogEvent
-from logsentry.server import Outcome, human_size, run_checks, server_status
+from logsentry.live import LiveReader
+from logsentry.model import Alert, Level, LogEvent
+from logsentry.server import Outcome, fetch_health, human_size, run_checks, server_status
 from logsentry.storage import GROUP_BY, Database, EventFilter
 from logsentry.timeutil import parse_time_spec
 from logsentry.transport import TransportError, open_transport
 
 app = typer.Typer(help="Nadzor i analiza logova udaljenog servera.", no_args_is_help=True)
 server_app = typer.Typer(help="Provjera veze i stanja servera.", no_args_is_help=True)
+errors_app = typer.Typer(help="Greške grupirane po fingerprintu.", no_args_is_help=True)
 app.add_typer(server_app, name="server")
+app.add_typer(errors_app, name="errors")
 
 console = Console(highlight=False)
 err_console = Console(stderr=True, highlight=False)
@@ -388,6 +394,293 @@ def _print_details(event: LogEvent) -> None:
         fields = {"container": event.container, **fields}
     if fields:
         console.print(Text("    " + "  ".join(f"{k}={v}" for k, v in fields.items()), style="dim"))
+
+
+# --- watch ----------------------------------------------------------------------------------
+
+SEVERITY_STYLES = {Level.WARNING: "yellow", Level.ERROR: "red", Level.CRITICAL: "bold red"}
+
+
+def format_alert(alert: Alert) -> Text:
+    style = SEVERITY_STYLES.get(alert.severity, "red")
+    line = Text()
+    line.append(alert.ts.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3], style="dim")
+    line.append(
+        f" ▲ ALERT {DETECTORS.get(alert.detector, alert.detector)}: ", style=f"reverse {style}"
+    )
+    line.append(" " + alert.title, style=style)
+    return line
+
+
+@app.command()
+def watch(
+    source: SourceFilter = None,
+    container: ContainerFilter = None,
+    level: Annotated[
+        str | None, typer.Option("--level", "-l", help="Prikaži samo ovu razinu i više.")
+    ] = None,
+    grep: Annotated[
+        str | None, typer.Option("--grep", "-g", help="Prikaži samo zapise koji odgovaraju regexu.")
+    ] = None,
+    detect: Annotated[
+        bool, typer.Option("--detect/--no-detect", help="Pokreći detektore nad novim zapisima.")
+    ] = True,
+    interval: Annotated[
+        float, typer.Option(help="Koliko često se provjeravaju datoteke, u sekundama.", min=0.2)
+    ] = 1.0,
+    duration: Annotated[
+        float | None, typer.Option(help="Zaustavi se nakon toliko sekundi (inače Ctrl+C).")
+    ] = None,
+) -> None:
+    """Prati izvore uživo, sprema zapise u bazu i odmah javlja alerte.
+
+    Filtri određuju samo što se ispisuje. U bazu i detektorima idu svi zapisi.
+    """
+    profile = load_profile()
+    min_level = parse_level(level)
+    try:
+        pattern = re.compile(grep) if grep else None
+    except re.error as exc:
+        fail(f"--grep: neispravan regex ({exc})")
+
+    def shown(event: LogEvent) -> bool:
+        return (
+            (min_level is None or event.level >= min_level)
+            and (not container or event.container in container)
+            and (pattern is None or pattern.search(event.raw) is not None)
+        )
+
+    try:
+        selected = [profile.source(name) for name in source] if source else list(profile.sources)
+        with open_transport(profile) as transport, Database(profile.database) as db:
+            # Prvo se dočita sve što je nastalo od zadnjeg puta, bez ispisa.
+            with console.status("Dočitavam zapise nastale od zadnjeg čitanja…"):
+                reports = fetch_sources(profile, transport, db, [s.name for s in selected])
+            caught_up = sum(r.events for r in reports)
+            for report in reports:
+                if report.error:
+                    err_console.print(f"[yellow]{report.source}:[/yellow] {report.error}")
+
+            engine = None
+            if detect:
+                # Detektori kreću zagrijani: znaju koje su greške već viđene i kolika je
+                # uobičajena razina grešaka u zadnjih sat vremena.
+                engine = Engine.for_profile(profile, known_errors=db.known_fingerprints())
+                warm = EventFilter(since=datetime.now(UTC) - timedelta(hours=1))
+                for event in db.iter_events(warm):
+                    engine.feed(event)
+
+            names = ", ".join(s.name for s in selected)
+            console.print(
+                f"[dim]Dočitano {caught_up:,} zapisa. Pratim: {names}. Prekid: Ctrl+C.[/dim]"
+            )
+            _watch_loop(profile, transport, db, selected, engine, shown, interval, duration)
+    except (TransportError, ConfigError) as exc:
+        fail(str(exc))
+
+
+def _watch_loop(profile, transport, db, selected, engine, shown, interval, duration) -> None:
+    cursors = {s.name: db.get_cursor(s.name) for s in selected}
+    reader = LiveReader(profile, transport, selected, cursors, interval)
+    deadline = None if duration is None else time.monotonic() + duration
+    seen_notes: set[tuple[str, str]] = set()
+    counts = {"events": 0, "alerts": 0}
+    health_state: str | None = None
+    next_health = 0.0
+    next_tick = time.monotonic() + 1.0
+
+    def handle_alerts(alerts: list[Alert]) -> None:
+        if not alerts:
+            return
+        with db.transaction():
+            db.insert_alerts(alerts)
+        counts["alerts"] += len(alerts)
+        for alert in alerts:
+            console.print(format_alert(alert))
+
+    reader.start()
+    try:
+        while deadline is None or time.monotonic() < deadline:
+            batch = reader.get(timeout=0.25)
+            if batch is not None:
+                for note in [*batch.warnings, *([batch.error] if batch.error else [])]:
+                    if (batch.source, note) not in seen_notes:
+                        seen_notes.add((batch.source, note))
+                        err_console.print(f"[yellow]{batch.source}:[/yellow] {note}")
+                if batch.events:
+                    # Zapisi i pozicija izvora spremaju se zajedno, kao kod naredbe fetch.
+                    with db.transaction():
+                        db.insert_events(batch.events)
+                        db.save_cursor(batch.source, batch.cursor)
+                    counts["events"] += len(batch.events)
+                    alerts: list[Alert] = []
+                    for event in batch.events:
+                        if shown(event):
+                            console.print(format_event(event))
+                        if engine is not None:
+                            alerts.extend(engine.feed(event))
+                    handle_alerts(alerts)
+
+            now = time.monotonic()
+            if engine is not None and now >= next_tick:
+                next_tick = now + 1.0
+                handle_alerts(engine.tick(datetime.now(UTC)))
+            if profile.health_url and now >= next_health:
+                next_health = now + 10.0
+                health = fetch_health(transport, profile.health_url)
+                if health_state is not None and health.summary.split(", radi")[0] != health_state:
+                    color = "green" if health.ok else "red"
+                    console.print(f"[{color}]● /health: {health.summary}[/{color}]")
+                health_state = health.summary.split(", radi")[0]
+    except KeyboardInterrupt:
+        pass
+    finally:
+        reader.stop()
+    console.print(
+        f"[dim]Praćenje završeno: {counts['events']:,} novih zapisa, "
+        f"{counts['alerts']} alerta.[/dim]"
+    )
+
+
+# --- errors ---------------------------------------------------------------------------------
+
+
+@errors_app.command("top")
+def errors_top(
+    since: SinceOption = None,
+    source: SourceFilter = None,
+    container: ContainerFilter = None,
+    limit: Annotated[int, typer.Option("--limit", "-n", help="Najviše grupa.", min=1)] = 15,
+) -> None:
+    """Najčešće greške: broj, prvo i zadnje pojavljivanje, izvori."""
+    profile = load_profile()
+    flt = EventFilter(
+        since=parse_since(since, "--since"), sources=source or [], containers=container or []
+    )
+    with Database(profile.database) as db:
+        groups = db.error_groups(flt, limit)
+    if not groups:
+        console.print("[dim]Nema grešaka za zadane uvjete.[/dim]")
+        return
+    table = Table(title="Greške po fingerprintu", title_justify="left")
+    table.add_column("Fingerprint", style="cyan", no_wrap=True)
+    table.add_column("Broj", justify="right")
+    table.add_column("Prvi put", no_wrap=True)
+    table.add_column("Zadnji put", no_wrap=True)
+    table.add_column("Izvori")
+    table.add_column("Predložak poruke")
+    for g in groups:
+        table.add_row(
+            g.fp,
+            f"{g.count:,}",
+            _fmt(g.first),
+            _ago(g.last),
+            ", ".join(g.sources),
+            Text(template(g.example), style=LEVEL_STYLES[g.level]),
+        )
+    console.print(table)
+    console.print("[dim]Detalji i traceback: logsentry errors show FINGERPRINT[/dim]")
+
+
+@errors_app.command("show")
+def errors_show(
+    fp: Annotated[str, typer.Argument(help="Fingerprint ili njegov početak.")],
+    examples: Annotated[int, typer.Option("--examples", "-n", help="Broj primjera.", min=1)] = 3,
+) -> None:
+    """Jedna greška: primjeri zapisa i puni traceback."""
+    profile = load_profile()
+    with Database(profile.database) as db:
+        matching = [g for g in db.error_groups(EventFilter(), limit=100_000) if g.fp.startswith(fp)]
+        if not matching:
+            fail(f"nema greške s fingerprintom {fp!r} (vidi `logsentry errors top`)")
+        if len(matching) > 1:
+            fail(f"{fp!r} odgovara više grešaka: {', '.join(g.fp for g in matching[:8])}")
+        group = matching[0]
+        events = db.events_by_fingerprint(group.fp, examples)
+
+    console.print(f"[bold cyan]{group.fp}[/bold cyan]  {template(group.example)}")
+    console.print(
+        f"[dim]{group.count:,} pojavljivanja, prvi put {_fmt(group.first)}, "
+        f"zadnji put {_fmt(group.last)} UTC, izvori: {', '.join(group.sources)}[/dim]\n"
+    )
+    # Stariji primjeri u jednom retku, a zadnji s tracebackom i svim poljima.
+    for event in events[:-1]:
+        console.print(format_event(event))
+    console.print(format_event(events[-1]))
+    _print_details(events[-1])
+
+
+# --- analyze --------------------------------------------------------------------------------
+
+
+def _alert_table(alerts: list[Alert], title: str) -> Table:
+    table = Table(title=title, title_justify="left")
+    table.add_column("Vrijeme (UTC)", no_wrap=True)
+    table.add_column("Detektor", no_wrap=True)
+    table.add_column("Ozbiljnost", no_wrap=True)
+    table.add_column("Nalaz")
+    for alert in alerts:
+        style = SEVERITY_STYLES.get(alert.severity, "")
+        table.add_row(
+            alert.ts.strftime("%Y-%m-%d %H:%M:%S"),
+            DETECTORS.get(alert.detector, alert.detector),
+            Text(alert.severity.name, style=style),
+            alert.title,
+        )
+    return table
+
+
+@app.command()
+def analyze(
+    since: SinceOption = None,
+    until: Annotated[str | None, typer.Option(help="Do kada, isti oblik kao --since.")] = None,
+    detector: Annotated[
+        list[str] | None,
+        typer.Option("--detector", "-D", help=f"Samo ovaj detektor: {', '.join(DETECTORS)}."),
+    ] = None,
+) -> None:
+    """Pokreni sve detektore nad spremljenom poviješću i ispiši alerte."""
+    for name in detector or []:
+        if name not in DETECTORS:
+            fail(f"--detector mora biti jedno od: {', '.join(DETECTORS)}")
+    profile = load_profile()
+    start, end = parse_since(since, "--since"), parse_since(until, "--until")
+    with Database(profile.database) as db, console.status("Analiziram povijest…"):
+        result = analyze_history(db, profile)
+        # Alerti u bazi uvijek odgovaraju cijeloj povijesti, neovisno o filtrima ispisa.
+        with db.transaction():
+            db.replace_alerts(result.alerts)
+
+    alerts = [
+        a
+        for a in result.alerts
+        if (start is None or a.ts >= start)
+        and (end is None or a.ts < end)
+        and (not detector or a.detector in detector)
+    ]
+    if not result.events:
+        console.print("[dim]Baza je prazna. Pokreni `logsentry fetch`.[/dim]")
+        return
+    if alerts:
+        console.print(_alert_table(alerts, "Alerti"))
+    else:
+        console.print("[green]Nema alerta za zadane uvjete.[/green]")
+    summary = ", ".join(
+        f"{DETECTORS[name]}: {sum(1 for a in alerts if a.detector == name)}"
+        for name in DETECTORS
+        if any(a.detector == name for a in alerts)
+    )
+    console.print(
+        f"[dim]Obrađeno {result.events:,} zapisa, {len(alerts)} alerta"
+        f"{' (' + summary + ')' if summary else ''}. "
+        f"Ponavljanja istog nalaza prešućena: {result.suppressed:,}.[/dim]"
+    )
+    fingerprints = result.engine.fingerprints
+    if fingerprints and fingerprints.groups:
+        console.print(
+            f"[dim]Različitih grešaka: {len(fingerprints.groups)}. "
+            "Pregled: logsentry errors top[/dim]"
+        )
 
 
 # --- stats ----------------------------------------------------------------------------------

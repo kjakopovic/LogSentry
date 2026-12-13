@@ -118,3 +118,76 @@ def test_source_summaries(db: Database) -> None:
     summaries = {s.source: s for s in db.source_summaries()}
     assert summaries["app"].events == 3
     assert summaries["nginx"].last == T0 + timedelta(minutes=75)
+
+
+def test_error_groups_and_fingerprint_lookup(db: Database) -> None:
+    with db.transaction():
+        db.insert_events(
+            [
+                event(11, Level.ERROR, "Database error: connection refused", source="api-stdout"),
+                event(12, Level.WARNING, "User 7 not found"),
+            ]
+        )
+    groups = db.error_groups(EventFilter())
+
+    assert [(g.count, g.sources) for g in groups] == [(2, ["api-stdout", "app"]), (1, ["nginx"])]
+    assert groups[0].first == T0 + timedelta(minutes=10)
+    assert groups[0].example.message == "Database error: connection refused"
+    # Upozorenja nemaju fingerprint, pa nisu među greškama.
+    assert db.known_fingerprints() == {g.fp for g in groups}
+
+    found = db.events_by_fingerprint(groups[0].fp[:4])
+    assert [e.source for e in found] == ["app", "api-stdout"]
+    assert db.events_by_fingerprint("0000000000") == []
+
+
+def test_iter_events_is_chronological_across_sources(db: Database) -> None:
+    with db.transaction():
+        db.insert_events([event(7, Level.INFO, "late insert, early time", source="nginx")])
+
+    times = [e.ts for e in db.iter_events()]
+    assert times == sorted(times) and len(times) == 6
+
+
+def test_alerts_roundtrip_and_replace(db: Database) -> None:
+    from logsentry.model import Alert
+
+    alert = Alert(T0, "bruteforce", Level.CRITICAL, "203.0.113.9", "Brute-force", {"failures": 12})
+    later = Alert(T0 + timedelta(hours=1), "scan", Level.ERROR, "203.0.113.9", "Skeniranje")
+    with db.transaction():
+        assert db.insert_alerts([alert, later]) == 2
+        assert db.insert_alerts([alert]) == 0  # isti alert sprema se jednom
+
+    assert db.alerts() == [alert, later]
+    assert db.alerts(since=T0 + timedelta(minutes=1)) == [later]
+    assert db.alerts(detectors=["bruteforce"]) == [alert]
+
+    with db.transaction():
+        db.replace_alerts([later])
+    assert db.alerts() == [later]
+
+
+def test_old_database_is_migrated(tmp_path: Path) -> None:
+    import sqlite3
+
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE events (
+            id INTEGER PRIMARY KEY, ts TEXT NOT NULL, source TEXT NOT NULL, container TEXT,
+            level INTEGER NOT NULL, message TEXT NOT NULL, raw TEXT NOT NULL,
+            extra TEXT NOT NULL DEFAULT '{}'
+        );
+        INSERT INTO events (ts, source, level, message, raw)
+        VALUES ('2026-11-19T10:00:00.000000Z', 'app', 40, 'User 5 exploded', 'x'),
+               ('2026-11-19T10:00:01.000000Z', 'app', 20, 'fine', 'y');
+        PRAGMA user_version = 1;
+        """
+    )
+    conn.close()
+
+    with Database(path) as migrated:
+        groups = migrated.error_groups(EventFilter())
+        assert [(g.count, g.example.message) for g in groups] == [(1, "User 5 exploded")]
+        assert migrated.count(EventFilter()) == 2

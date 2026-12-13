@@ -45,3 +45,15 @@ class LogEvent:
         if self.ts.tzinfo is None:
             raise ValueError("ts mora imati vremensku zonu")
         self.ts = self.ts.astimezone(UTC)
+
+
+@dataclass(slots=True)
+class Alert:
+    """Nalaz detektora. `key` je ono na što se nalaz odnosi (IP adresa, kontejner, fingerprint)."""
+
+    ts: datetime
+    detector: str
+    severity: Level
+    key: str
+    title: str
+    details: dict[str, Any] = field(default_factory=dict)

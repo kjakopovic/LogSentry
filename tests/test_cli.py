@@ -1,4 +1,5 @@
 import shutil
+import threading
 from pathlib import Path
 
 import pytest
@@ -7,6 +8,8 @@ from typer.testing import CliRunner
 
 from logsentry import __version__
 from logsentry.cli import app
+from logsentry.config import load_config
+from logsentry.storage import Database, EventFilter
 
 runner = CliRunner(env={"COLUMNS": "200"})
 
@@ -32,6 +35,10 @@ type = "file"
 path = "{log_dir / "access.log"}"
 parser = "nginx"
 container = "nginx"
+
+# Testni logovi su stari, pa bi ih detektor tišine uživo odmah prijavio.
+[detectors]
+silence = 1e12
 """
     )
 
@@ -103,3 +110,27 @@ def test_init_writes_loadable_config(tmp_path: Path) -> None:
     text = path.read_text()
     assert text.count("default_profile") == 1
     assert "[profiles.vps]" in text
+
+
+def test_watch_stores_new_lines_and_alerts(config: Path, tmp_path: Path) -> None:
+    access = tmp_path / "logs" / "access.log"
+    attack = "".join(
+        f'203.0.113.9 - - [19/Nov/2026:18:00:{i:02d} +0000] "POST /login HTTP/1.1" 401 30 '
+        f'"-" "python-requests/2.32" rt=0.004 urt="0.004"\n'
+        for i in range(12)
+    )
+    # Prvo pokretanje dočita postojeće retke, a napad stiže dok praćenje traje.
+    writer = threading.Timer(0.6, lambda: access.open("a").write(attack))
+    writer.start()
+    result = invoke(config, "watch", "--duration", "2.5", "--interval", "0.2", "-l", "error")
+    writer.join()
+
+    assert result.exit_code == 0, result.output
+    assert "Dočitano 16 zapisa" in result.output
+    assert "ALERT brute-force" in result.output and "203.0.113.9" in result.output
+    assert "POST /login -> 401" not in result.output  # filtar razine skriva upozorenja
+    assert "12 novih zapisa, 1 alerta" in result.output
+
+    with Database(load_config(config).profile().database) as db:
+        assert [a.detector for a in db.alerts()] == ["bruteforce"]
+        assert db.count(EventFilter(sources=["nginx"])) == 20

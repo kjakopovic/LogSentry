@@ -14,10 +14,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from logsentry.model import Level, LogEvent
+from logsentry.detectors.fingerprint import fingerprint
+from logsentry.model import Alert, Level, LogEvent
 from logsentry.timeutil import from_storage, to_storage
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -28,7 +29,8 @@ CREATE TABLE IF NOT EXISTS events (
     level     INTEGER NOT NULL,
     message   TEXT    NOT NULL,
     raw       TEXT    NOT NULL,
-    extra     TEXT    NOT NULL DEFAULT '{}'
+    extra     TEXT    NOT NULL DEFAULT '{}',
+    fp        TEXT
 );
 CREATE INDEX IF NOT EXISTS events_ts ON events (ts);
 CREATE INDEX IF NOT EXISTS events_source_ts ON events (source, ts);
@@ -49,7 +51,22 @@ CREATE TABLE IF NOT EXISTS cursors (
     state      TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS alerts (
+    id       INTEGER PRIMARY KEY,
+    ts       TEXT    NOT NULL,
+    detector TEXT    NOT NULL,
+    severity INTEGER NOT NULL,
+    key      TEXT    NOT NULL,
+    title    TEXT    NOT NULL,
+    details  TEXT    NOT NULL DEFAULT '{}',
+    UNIQUE (detector, key, ts)
+);
+CREATE INDEX IF NOT EXISTS alerts_ts ON alerts (ts);
 """
+
+# Indeks nad stupcem fp stvara se nakon migracije, jer ga stara baza još nema.
+FP_INDEX = "CREATE INDEX IF NOT EXISTS events_fp ON events (fp) WHERE fp IS NOT NULL"
 
 # Grupiranje za `stats --by`. Ključevi su fiksni, pa se u SQL nikad ne umeće korisnički unos.
 GROUP_BY = {
@@ -110,6 +127,17 @@ class SourceSummary:
     fetched_at: datetime | None
 
 
+@dataclass(frozen=True, slots=True)
+class ErrorGroupRow:
+    fp: str
+    count: int
+    first: datetime
+    last: datetime
+    level: Level
+    sources: list[str]
+    example: LogEvent
+
+
 class Database:
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -122,7 +150,21 @@ class Database:
             raise RuntimeError(f"{path} je iz novije verzije alata (shema {version})")
         with self.conn:
             self.conn.executescript(SCHEMA)
+            if version == 1:
+                self._migrate_to_v2()
+            self.conn.execute(FP_INDEX)
             self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    def _migrate_to_v2(self) -> None:
+        """Baza iz 2. kontrolne točke nema fingerprint grešaka: dodaj stupac i izračunaj ga."""
+        self.conn.execute("ALTER TABLE events ADD COLUMN fp TEXT")
+        rows = self.conn.execute(
+            "SELECT * FROM events WHERE level >= ?", (int(Level.ERROR),)
+        ).fetchall()
+        self.conn.executemany(
+            "UPDATE events SET fp = ? WHERE id = ?",
+            [(fingerprint(_row_to_event(row)), row["id"]) for row in rows],
+        )
 
     def close(self) -> None:
         self.conn.close()
@@ -152,6 +194,7 @@ class Database:
                     event.message,
                     event.raw,
                     json.dumps(event.extra, ensure_ascii=False, default=str),
+                    fingerprint(event) if event.level >= Level.ERROR else None,
                 )
             )
             if len(batch) >= batch_size:
@@ -161,8 +204,8 @@ class Database:
 
     def _insert_batch(self, rows: list[tuple[Any, ...]]) -> int:
         self.conn.executemany(
-            "INSERT INTO events (ts, source, container, level, message, raw, extra) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO events (ts, source, container, level, message, raw, extra, fp) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             rows,
         )
         return len(rows)
@@ -195,6 +238,148 @@ class Database:
             [*params, limit],
         ).fetchall()
         return [_row_to_event(row) for row in reversed(rows)]
+
+    def iter_events(self, flt: EventFilter | None = None) -> Iterator[LogEvent]:
+        """Svi zapisi vremenskim redom, iz svih izvora zajedno. Ovako ih dobivaju detektori."""
+        where, params = (flt or EventFilter()).where()
+        cursor = self.conn.execute(f"SELECT * FROM events{where} ORDER BY ts, id", params)
+        while rows := cursor.fetchmany(2000):
+            yield from (_row_to_event(row) for row in rows)
+
+    def known_fingerprints(self) -> set[str]:
+        rows = self.conn.execute("SELECT DISTINCT fp FROM events WHERE fp IS NOT NULL")
+        return {row["fp"] for row in rows}
+
+    def error_groups(self, flt: EventFilter, limit: int = 20) -> list[ErrorGroupRow]:
+        """Greške grupirane po fingerprintu, najčešće prve."""
+        where, params = flt.where()
+        where += (" AND " if where else " WHERE ") + "fp IS NOT NULL"
+        rows = self.conn.execute(
+            f"""
+            SELECT fp, count(*) AS n, min(ts) AS first, max(ts) AS last, max(level) AS level,
+                   group_concat(DISTINCT source) AS sources, max(id) AS example_id
+            FROM events{where} GROUP BY fp ORDER BY n DESC, fp LIMIT ?
+            """,
+            [*params, limit],
+        ).fetchall()
+        groups = []
+        for row in rows:
+            example = self.conn.execute(
+                "SELECT * FROM events WHERE id = ?", (row["example_id"],)
+            ).fetchone()
+            groups.append(
+                ErrorGroupRow(
+                    fp=row["fp"],
+                    count=row["n"],
+                    first=from_storage(row["first"]),
+                    last=from_storage(row["last"]),
+                    level=Level(row["level"]),
+                    sources=sorted(row["sources"].split(",")),
+                    example=_row_to_event(example),
+                )
+            )
+        return groups
+
+    def events_by_fingerprint(self, prefix: str, limit: int = 5) -> list[LogEvent]:
+        """Najnoviji zapisi s fingerprintom koji počinje zadanim znakovima."""
+        hex_prefix = "".join(ch for ch in prefix.lower() if ch in "0123456789abcdef")
+        rows = self.conn.execute(
+            "SELECT * FROM events WHERE fp LIKE ? ORDER BY ts DESC, id DESC LIMIT ?",
+            (hex_prefix + "%", limit),
+        ).fetchall()
+        return [_row_to_event(row) for row in reversed(rows)]
+
+    def time_range(self) -> tuple[datetime, datetime] | None:
+        row = self.conn.execute("SELECT min(ts) AS first, max(ts) AS last FROM events").fetchone()
+        if row["first"] is None:
+            return None
+        return from_storage(row["first"]), from_storage(row["last"])
+
+    def bucket_counts(
+        self, flt: EventFilter, bucket_chars: int, key_sql: str = "level"
+    ) -> list[tuple[str, Any, int]]:
+        """Broj zapisa po vremenskom razredu i ključu. bucket_chars: 16 = minuta, 13 = sat."""
+        if key_sql not in ("level", "source", "json_extract(extra, '$.status')"):
+            raise ValueError(key_sql)
+        where, params = flt.where()
+        rows = self.conn.execute(
+            f"SELECT substr(ts, 1, {int(bucket_chars)}) AS bucket, {key_sql} AS key, "
+            f"count(*) AS n FROM events{where} GROUP BY bucket, key ORDER BY bucket",
+            params,
+        )
+        return [(row["bucket"], row["key"], row["n"]) for row in rows]
+
+    def top_clients(self, flt: EventFilter, limit: int = 10) -> list[tuple[str, int, int]]:
+        """Adrese s najviše odgovora 4xx i 5xx: (adresa, broj zahtjeva, broj neuspjelih)."""
+        where, params = flt.where()
+        where += (
+            " AND " if where else " WHERE "
+        ) + "json_extract(extra, '$.client_ip') IS NOT NULL"
+        rows = self.conn.execute(
+            f"""
+            SELECT json_extract(extra, '$.client_ip') AS ip, count(*) AS n,
+                   sum(json_extract(extra, '$.status') >= 400) AS failed
+            FROM events{where} GROUP BY ip HAVING failed > 0 ORDER BY failed DESC, ip LIMIT ?
+            """,
+            [*params, limit],
+        )
+        return [(row["ip"], row["n"], row["failed"]) for row in rows]
+
+    # --- alerti -------------------------------------------------------------------------
+
+    def insert_alerts(self, alerts: Iterable[Alert]) -> int:
+        """Sprema alerte. Isti alert (detektor, ključ, vrijeme) sprema se samo jednom."""
+        cursor = self.conn.executemany(
+            "INSERT OR IGNORE INTO alerts (ts, detector, severity, key, title, details) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    to_storage(a.ts),
+                    a.detector,
+                    int(a.severity),
+                    a.key,
+                    a.title,
+                    json.dumps(a.details, ensure_ascii=False, default=str),
+                )
+                for a in alerts
+            ],
+        )
+        return cursor.rowcount
+
+    def replace_alerts(self, alerts: Iterable[Alert]) -> None:
+        """`analyze` računa alerte iz cijele povijesti, pa stari više ne vrijede."""
+        self.conn.execute("DELETE FROM alerts")
+        self.insert_alerts(alerts)
+
+    def alerts(
+        self,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        detectors: list[str] | None = None,
+    ) -> list[Alert]:
+        clauses, params = [], []
+        if since is not None:
+            clauses.append("ts >= ?")
+            params.append(to_storage(since))
+        if until is not None:
+            clauses.append("ts < ?")
+            params.append(to_storage(until))
+        if detectors:
+            clauses.append(f"detector IN ({', '.join('?' * len(detectors))})")
+            params.extend(detectors)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = self.conn.execute(f"SELECT * FROM alerts{where} ORDER BY ts, id", params)
+        return [
+            Alert(
+                ts=from_storage(row["ts"]),
+                detector=row["detector"],
+                severity=Level(row["severity"]),
+                key=row["key"],
+                title=row["title"],
+                details=json.loads(row["details"]),
+            )
+            for row in rows
+        ]
 
     def count(self, flt: EventFilter) -> int:
         where, params = flt.where()
