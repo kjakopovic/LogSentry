@@ -12,7 +12,7 @@ from rich.table import Table
 from rich.text import Text
 
 from logsentry import __version__
-from logsentry.analysis import analyze_history
+from logsentry.analysis import analyze_history, evaluate, load_incidents
 from logsentry.config import (
     HOST_KEY_POLICIES,
     ConfigError,
@@ -681,6 +681,97 @@ def analyze(
             f"[dim]Različitih grešaka: {len(fingerprints.groups)}. "
             "Pregled: logsentry errors top[/dim]"
         )
+
+
+# --- report ---------------------------------------------------------------------------------
+
+
+@app.command()
+def report(
+    since: Annotated[str, typer.Option(help="Od kada: 30m, 2h, 7d ili datum, u UTC-u.")] = "24h",
+    until: Annotated[str | None, typer.Option(help="Do kada (zadano: sada).")] = None,
+    output: Annotated[Path, typer.Option("--output", "-o", help="Datoteka izvještaja.")] = Path(
+        "logsentry-report.html"
+    ),
+    top: Annotated[int, typer.Option(help="Koliko najčešćih grešaka prikazati.", min=1)] = 10,
+) -> None:
+    """Napravi HTML izvještaj s grafovima za zadano razdoblje."""
+    profile = load_profile()
+    start = parse_since(since, "--since")
+    end = parse_since(until, "--until") or datetime.now(UTC)
+    assert start is not None
+    if start >= end:
+        fail("--since mora biti prije --until")
+    with console.status("Izrađujem izvještaj…"):
+        from logsentry.report.html import build_report  # matplotlib se sporo učitava
+
+        with Database(profile.database) as db:
+            html = build_report(db, profile, start, end, top)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(html, encoding="utf-8")
+    console.print(f"[green]✓[/green] Izvještaj spremljen u [bold]{output}[/bold]")
+
+
+# --- evaluate -------------------------------------------------------------------------------
+
+
+@app.command("evaluate")
+def evaluate_command(
+    incidents: Annotated[
+        Path,
+        typer.Option(
+            "--incidents", "-i", help="Zapisnik incidenata generatora prometa (--incident-log)."
+        ),
+    ],
+) -> None:
+    """Usporedi alerte s incidentima generatora: preciznost, odziv i kašnjenje."""
+    profile = load_profile()
+    try:
+        known = load_incidents(incidents)
+    except FileNotFoundError:
+        fail(f"{incidents} ne postoji")
+    except ValueError as exc:
+        fail(str(exc))
+    if not known:
+        fail(f"{incidents} nema nijedan incident")
+    with Database(profile.database) as db, console.status("Analiziram povijest…"):
+        result = evaluate(known, analyze_history(db, profile).alerts)
+
+    table = Table(title="Incidenti", title_justify="left")
+    table.add_column("Scenarij")
+    table.add_column("Početak (UTC)", no_wrap=True)
+    table.add_column("Trajanje", justify="right")
+    table.add_column("Otkriven")
+    table.add_column("Kašnjenje", justify="right")
+    table.add_column("Detektori")
+    for incident in result.incidents:
+        found = sorted({DETECTORS.get(a.detector, a.detector) for a in incident.alerts})
+        table.add_row(
+            incident.scenario + (f" ({incident.ip})" if incident.ip else ""),
+            incident.start.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S"),
+            f"{(incident.end - incident.start).total_seconds():.0f} s",
+            "[green]da[/green]" if incident.detected else "[red]ne[/red]",
+            f"{incident.delay:.1f} s" if incident.delay is not None else "-",
+            ", ".join(found) or "-",
+        )
+    console.print(table)
+    if result.false_alerts:
+        console.print(_alert_table(result.false_alerts, "Alerti bez pripadnog incidenta"))
+
+    def percent(value: float | None) -> str:
+        return "-" if value is None else f"{value:.0%}"
+
+    detected = sum(1 for i in result.incidents if i.detected)
+    console.print(
+        f"Odziv: [bold]{percent(result.recall)}[/bold] "
+        f"({detected} od {len(result.incidents)} incidenata otkriveno)"
+    )
+    console.print(
+        f"Preciznost: [bold]{percent(result.precision)}[/bold] "
+        f"({result.true_alerts} od {len(result.alerts)} alerta odgovara incidentu)"
+    )
+    if detected < len(result.incidents):
+        raise typer.Exit(1)
 
 
 # --- stats ----------------------------------------------------------------------------------

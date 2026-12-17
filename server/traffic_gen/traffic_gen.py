@@ -18,6 +18,7 @@ import urllib.error
 import urllib.request
 from collections import Counter
 from collections.abc import Callable
+from datetime import UTC, datetime
 
 # Rasponi rezervirani za dokumentaciju (RFC 5737): simulirani klijenti
 # razlikuju se od stvarnih posjetitelja servera.
@@ -141,6 +142,7 @@ def normal(client: Client, args: argparse.Namespace) -> None:
 
 def bruteforce(client: Client, args: argparse.Namespace) -> None:
     ip = f"{ATTACKER_NET}.{random.randint(1, 254)}"
+    args.attacker_ip = ip
     print(f"bruteforce s adrese {ip}")
 
     def attempt() -> None:
@@ -155,6 +157,7 @@ def bruteforce(client: Client, args: argparse.Namespace) -> None:
 
 def scan(client: Client, args: argparse.Namespace) -> None:
     ip = f"{ATTACKER_NET}.{random.randint(1, 254)}"
+    args.attacker_ip = ip
     print(f"skeniranje s adrese {ip}")
     _paced(
         args.rate,
@@ -203,6 +206,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--base-url", default="http://127.0.0.1")
     parser.add_argument("--duration", type=float, help="trajanje u sekundama")
     parser.add_argument("--rate", type=float, help="broj zahtjeva u sekundi")
+    parser.add_argument(
+        "--incident-log",
+        help="datoteka u koju se dopisuje točno vrijeme incidenta (za `logsentry evaluate`)",
+    )
     args = parser.parse_args()
 
     _, default_duration, default_rate = SCENARIOS[args.scenario]
@@ -221,12 +228,28 @@ def main() -> None:
     args = parse_args()
     client = Client(args.base_url)
     run, _, _ = SCENARIOS[args.scenario]
+    started = datetime.now(UTC)
     try:
         run(client, args)
     except KeyboardInterrupt:
         pass
     finally:
         print(f"{args.scenario}: {client.summary()}")
+        if args.incident_log and args.scenario != "normal":
+            record_incident(args, started, datetime.now(UTC))
+
+
+def record_incident(args: argparse.Namespace, started: datetime, ended: datetime) -> None:
+    """Dopisuje incident u zapisnik: JSON po retku, vremena u UTC-u."""
+    entry = {
+        "scenario": args.scenario,
+        "start": started.isoformat(timespec="milliseconds"),
+        "end": ended.isoformat(timespec="milliseconds"),
+        "ip": getattr(args, "attacker_ip", None),
+    }
+    with open(args.incident_log, "a", encoding="utf-8") as file:
+        file.write(json.dumps(entry) + "\n")
+    print(f"incident zapisan u {args.incident_log}")
 
 
 if __name__ == "__main__":

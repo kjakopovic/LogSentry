@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="hr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LogSentry izvještaj · {{ profile }}</title>
+<style>
+  :root { --ink: #0b0b0b; --muted: #52514e; --line: #e1e0d9; --page: #f9f9f7; --card: #fcfcfb;
+          --teal: #0e6b7d; --warn: #9a6400; --err: #b42323; }
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, "Ubuntu Sans", "Segoe UI", sans-serif; font-size: 14px;
+         line-height: 1.5; color: var(--ink); background: var(--page); margin: 0; }
+  main { max-width: 1080px; margin: 0 auto; padding: 28px 16px 48px; }
+  h1 { font-size: 24px; margin: 0 0 4px; }
+  h1 span { color: var(--teal); font-family: ui-monospace, "Ubuntu Sans Mono", monospace; }
+  h2 { font-size: 17px; margin: 30px 0 10px; }
+  .meta { color: var(--muted); padding-bottom: 12px; border-bottom: 2px solid var(--teal); }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px;
+           margin-top: 18px; }
+  .tile, .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; }
+  .tile { padding: 12px 14px; }
+  .tile b { display: block; font-size: 24px; line-height: 1.2; }
+  .tile span { color: var(--muted); font-size: 12.5px; }
+  .card { padding: 14px 16px; margin-bottom: 14px; overflow-x: auto; }
+  .card h3 { margin: 0; font-size: 14.5px; }
+  .card p.note { margin: 2px 0 8px; color: var(--muted); font-size: 12.5px; }
+  .card img { display: block; width: 100%; min-width: 560px; height: auto; }
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; font-size: 11.5px; letter-spacing: .05em; text-transform: uppercase;
+       color: var(--muted); font-weight: 600; padding: 6px 12px 6px 0;
+       border-bottom: 1.5px solid var(--ink); white-space: nowrap; }
+  td { padding: 7px 12px 7px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+  td.n, th.n { text-align: right; padding-right: 0; }
+  .mono, code, pre { font-family: ui-monospace, "Ubuntu Sans Mono", Consolas, monospace; }
+  .nowrap { white-space: nowrap; }
+  .sev { font-weight: 600; white-space: nowrap; }
+  .sev.warning { color: var(--warn); } .sev.error, .sev.critical { color: var(--err); }
+  details { border-bottom: 1px solid var(--line); padding: 8px 0; }
+  summary { cursor: pointer; }
+  summary code { color: var(--teal); font-weight: 600; margin-right: 8px; }
+  pre { background: #f1f1ee; border-left: 3px solid var(--teal); padding: 10px 12px; margin: 8px 0 4px;
+        font-size: 12px; overflow-x: auto; white-space: pre-wrap; word-break: break-word; }
+  .empty { color: var(--muted); }
+  .cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
+  footer { margin-top: 28px; color: var(--muted); font-size: 12.5px; }
+</style>
+</head>
+<body>
+<main>
+  <h1><span>logsentry</span> izvještaj</h1>
+  <div class="meta">
+    Profil <b>{{ profile }}</b> · razdoblje {{ since | ts }} – {{ until | ts }} (UTC)
+  </div>
+
+  <div class="tiles">
+    <div class="tile"><b>{{ total | num }}</b><span>zapisa u razdoblju</span></div>
+    <div class="tile"><b>{{ errors | num }}</b><span>grešaka ({{ error_share }})</span></div>
+    <div class="tile"><b>{{ alerts | length }}</b><span>alerta</span></div>
+    <div class="tile"><b>{{ groups | length }}</b><span>vrsta grešaka (prikazano)</span></div>
+  </div>
+
+  <h2>Alerti</h2>
+  <div class="card">
+  {% if alerts %}
+    <table>
+      <tr><th>Vrijeme (UTC)</th><th>Detektor</th><th>Ozbiljnost</th><th>Nalaz</th></tr>
+      {% for alert in alerts %}
+      <tr>
+        <td class="mono nowrap">{{ alert.ts | ts }}</td>
+        <td class="nowrap">{{ detector_names.get(alert.detector, alert.detector) }}</td>
+        <td class="sev {{ alert.severity.name | lower }}">{{ alert.severity.name }}</td>
+        <td>{{ alert.title }}</td>
+      </tr>
+      {% endfor %}
+    </table>
+    <p class="note" style="margin-top:8px">
+      {% for name, n in by_detector %}{{ name }}: {{ n }}{{ " · " if not loop.last }}{% endfor %}
+      {% if suppressed %} · ponavljanja istog nalaza unutar razdoblja mirovanja: {{ suppressed | num }}{% endif %}
+    </p>
+  {% else %}
+    <p class="empty">U ovom razdoblju detektori nisu javili nijedan alert.</p>
+  {% endif %}
+  </div>
+
+  <h2>Grafovi</h2>
+  {% for chart in charts %}
+  <div class="card">
+    <h3>{{ chart.title }}</h3>
+    <p class="note">{{ chart.note }}</p>
+    <img src="{{ chart.image }}" alt="{{ chart.title }}">
+  </div>
+  {% else %}
+  <div class="card"><p class="empty">Nema zapisa u ovom razdoblju.</p></div>
+  {% endfor %}
+
+  <h2>Greške po fingerprintu</h2>
+  <div class="card">
+  {% for item in groups %}
+    <details>
+      <summary>
+        <code>{{ item.group.fp }}</code>{{ item.template }}
+        <span class="empty"> · {{ item.group.count | num }}× · {{ item.group.sources | join(", ") }}
+        · prvi put {{ item.group.first | ts }}, zadnji put {{ item.group.last | ts }}</span>
+      </summary>
+      <pre>{{ item.group.example.message }}{% if item.trace %}
+
+{{ item.trace }}{% endif %}</pre>
+    </details>
+  {% else %}
+    <p class="empty">Nema grešaka u ovom razdoblju.</p>
+  {% endfor %}
+  </div>
+
+  <div class="cols">
+    <div>
+      <h2>Adrese s najviše neuspjelih zahtjeva</h2>
+      <div class="card">
+      {% if clients %}
+        <table>
+          <tr><th>Adresa</th><th class="n">Zahtjeva</th><th class="n">4xx i 5xx</th></tr>
+          {% for ip, requests, failed in clients %}
+          <tr><td class="mono">{{ ip }}</td><td class="n">{{ requests | num }}</td><td class="n">{{ failed | num }}</td></tr>
+          {% endfor %}
+        </table>
+      {% else %}
+        <p class="empty">Nema neuspjelih HTTP zahtjeva.</p>
+      {% endif %}
+      </div>
+    </div>
+    <div>
+      <h2>Zapisi po izvoru</h2>
+      <div class="card">
+        <table>
+          <tr><th>Izvor</th><th class="n">Zapisa</th></tr>
+          {% for source, n in sources %}
+          <tr><td>{{ source }}</td><td class="n">{{ n | num }}</td></tr>
+          {% else %}
+          <tr><td class="empty" colspan="2">Nema zapisa.</td></tr>
+          {% endfor %}
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <footer>Izrađeno {{ generated | ts }} UTC naredbom <code>logsentry report</code>.</footer>
+</main>
+</body>
+</html>

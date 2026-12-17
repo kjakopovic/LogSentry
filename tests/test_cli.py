@@ -112,6 +112,35 @@ def test_init_writes_loadable_config(tmp_path: Path) -> None:
     assert "[profiles.vps]" in text
 
 
+def test_errors_analyze_and_report(config: Path, tmp_path: Path) -> None:
+    assert invoke(config, "fetch").exit_code == 0
+
+    result = invoke(config, "errors", "top")
+    assert result.exit_code == 0, result.output
+    assert "Unhandled error on GET /reports/average | ZeroDivisionError" in result.output
+    assert "HTTP 502 GET /orders" in result.output
+
+    with Database(load_config(config).profile().database) as db:
+        fp = next(g.fp for g in db.error_groups(EventFilter()) if "ZeroDivision" in g.example.raw)
+    result = invoke(config, "errors", "show", fp[:5])
+    assert result.exit_code == 0, result.output
+    assert fp in result.output and "Traceback (most recent call last)" in result.output
+    assert invoke(config, "errors", "show", "ffffffffff").exit_code == 1
+
+    result = invoke(config, "analyze")
+    assert result.exit_code == 0, result.output
+    assert "Obrađeno 16 zapisa" in result.output
+    assert invoke(config, "analyze", "--detector", "magic").exit_code == 1
+
+    output = tmp_path / "out" / "report.html"
+    result = invoke(config, "report", "--since", "2026-11-19T17:00", "-o", str(output))
+    assert result.exit_code == 0, result.output
+    html = output.read_text(encoding="utf-8")
+    assert "Zapisi po razini" in html and "HTTP odgovori po statusu" in html
+    assert "ZeroDivisionError" in html and "data:image/svg+xml;base64," in html
+    assert "203.0.113.218" in html
+
+
 def test_watch_stores_new_lines_and_alerts(config: Path, tmp_path: Path) -> None:
     access = tmp_path / "logs" / "access.log"
     attack = "".join(
@@ -134,3 +163,31 @@ def test_watch_stores_new_lines_and_alerts(config: Path, tmp_path: Path) -> None
     with Database(load_config(config).profile().database) as db:
         assert [a.detector for a in db.alerts()] == ["bruteforce"]
         assert db.count(EventFilter(sources=["nginx"])) == 20
+
+
+def test_evaluate_reports_precision_and_recall(config: Path, tmp_path: Path) -> None:
+    access = tmp_path / "logs" / "access.log"
+    with access.open("a") as file:
+        for i in range(12):
+            file.write(
+                f'203.0.113.9 - - [19/Nov/2026:18:00:{i:02d} +0000] "POST /login HTTP/1.1" '
+                f'401 30 "-" "x" rt=0.004 urt="0.004"\n'
+            )
+    assert invoke(config, "fetch").exit_code == 0
+    incidents = tmp_path / "incidents.jsonl"
+    incidents.write_text(
+        '{"scenario": "bruteforce", "start": "2026-11-19T18:00:00+00:00", '
+        '"end": "2026-11-19T18:00:12+00:00", "ip": "203.0.113.9"}\n'
+    )
+
+    result = invoke(config, "evaluate", "--incidents", str(incidents))
+    assert result.exit_code == 0, result.output
+    assert "Odziv: 100%" in result.output and "Preciznost: 100%" in result.output
+
+    incidents.write_text(
+        '{"scenario": "scan", "start": "2026-11-19T18:00:00+00:00", '
+        '"end": "2026-11-19T18:00:12+00:00", "ip": "203.0.113.200"}\n'
+    )
+    result = invoke(config, "evaluate", "--incidents", str(incidents))
+    assert result.exit_code == 1
+    assert "Odziv: 0%" in result.output
